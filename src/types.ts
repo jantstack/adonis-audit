@@ -102,8 +102,15 @@ export interface AuditSink {
   emit(entry: AuditEntry): void | Promise<void>
 }
 
-/** Resuelve el actor de la petición en curso. Lo aporta la aplicación: los guards son suyos. */
-export type AuditActorResolver = () => AuditActorRef | null | undefined
+/**
+ * Resuelve el actor de la petición en curso. Lo aporta la aplicación: los
+ * guards son suyos.
+ *
+ * Puede devolver la ref ligera o la instancia completa — el motor distingue las
+ * dos. Restringirlo a la ref obligaría a quien ya tiene el modelo cargado a
+ * desmontarlo a mano para volver a montarlo dentro.
+ */
+export type AuditActorResolver = () => AuditTarget | null | undefined
 
 /** Referencia ligera a un actor o entidad: morph + id, sin cargar el modelo. */
 export interface AuditActorRef {
