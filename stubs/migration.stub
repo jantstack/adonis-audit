@@ -1,0 +1,48 @@
+{{{
+  exports({ to: app.migrationsPath(prefix + '_create_activity_logs_table.ts') })
+}}}
+import { BaseSchema } from '@adonisjs/lucid/schema'
+
+/**
+ * Tabla de auditoría.
+ *
+ * PK `uuid`, no un entero autoincremental. Es lo que permite que el registro se
+ * genere en la aplicación (y por tanto dentro de una transacción, y por tanto
+ * referenciable antes de escribirse) en vez de depender de un valor que solo
+ * existe después del INSERT.
+ *
+ * `entity_type`/`model_type` son strings y no claves foráneas: un rastro de
+ * auditoría debe sobrevivir al borrado de aquello que describe. Un FK haría
+ * justo lo contrario.
+ */
+export default class extends BaseSchema {
+  protected tableName = 'activity_logs'
+
+  async up() {
+    this.schema.createTable(this.tableName, (table) => {
+      table.uuid('uuid').primary().notNullable()
+
+      table.string('name').nullable().index()
+      table.text('description').nullable()
+      table.string('model_type').nullable()
+      table.string('model_id').nullable()
+      table.string('event').nullable()
+      table.string('entity_type').nullable()
+      table.string('entity_id').nullable()
+      table.json('current').nullable()
+      table.json('previous').nullable()
+      table.string('batch_id').nullable().index()
+
+      table.index(['model_type', 'model_id'])
+      table.index(['entity_type', 'entity_id'])
+      table.index(['event'])
+
+      table.timestamp('created_at')
+      table.timestamp('updated_at')
+    })
+  }
+
+  async down() {
+    this.schema.dropTable(this.tableName)
+  }
+}

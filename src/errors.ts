@@ -1,0 +1,47 @@
+import { Exception } from '@adonisjs/core/exceptions'
+
+/**
+ * Se pidió escribir dentro de una transacción a un store que no sabe
+ * participar de ella.
+ *
+ * Lanza en vez de descartar la transacción en silencio: el llamante pidió
+ * atomicidad explícitamente, y devolverle un "ok" sin dársela es la forma más
+ * dañina de fallar en un sistema de auditoría — el rastro parece existir.
+ */
+export class NonTransactionalStoreError extends Exception {
+  static status = 500
+  static code = 'E_AUDIT_STORE_NOT_TRANSACTIONAL'
+
+  constructor(storeName: string) {
+    super(
+      `El store de auditoría '${storeName}' no participa de transacciones, pero se le pasó una. ` +
+        `Usa el store 'database' para eventos transaccionales, o emite este evento fuera de la transacción.`
+    )
+  }
+}
+
+/** El store configurado no sabe leer y alguien pidió consultar el historial. */
+export class AuditStoreNotReadableError extends Exception {
+  static status = 500
+  static code = 'E_AUDIT_STORE_NOT_READABLE'
+
+  constructor(storeName: string) {
+    super(
+      `El store de auditoría '${storeName}' no implementa AuditReader: no puede consultarse el historial. ` +
+        `Verifica esta capacidad al arrancar con isAuditReader(store) si tu aplicación expone lectura.`
+    )
+  }
+}
+
+/** El modelo participa en auditoría polimórfica pero no declara su morph. */
+export class MissingMorphNameError extends Exception {
+  static status = 500
+  static code = 'E_AUDIT_MISSING_MORPH_NAME'
+
+  constructor(modelName: string) {
+    super(
+      `El modelo ${modelName} no declara un morph name (@MorphMap). ` +
+        `Sin él no se puede registrar de forma polimórfica en el log de auditoría.`
+    )
+  }
+}

@@ -1,0 +1,84 @@
+{
+  "name": "@jantstack/adonis-audit",
+  "version": "1.0.0",
+  "description": "Audit trail engine for AdonisJS + Lucid: one transactional store plus fan-out sinks, a Lucid CRUD mixin, polymorphic actors and entities, and a safe-by-default snapshot where auditable ⊆ serializable — fields hidden from your API never reach the trail.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Jose Tenorio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jantstack/adonis-audit.git"
+  },
+  "homepage": "https://github.com/jantstack/adonis-audit#readme",
+  "bugs": {
+    "url": "https://github.com/jantstack/adonis-audit/issues"
+  },
+  "keywords": [
+    "adonisjs",
+    "adonis",
+    "adonisjs-7",
+    "adonisjs-package",
+    "lucid",
+    "lucid-orm",
+    "audit",
+    "audit-log",
+    "audit-trail",
+    "activity-log",
+    "compliance",
+    "observability",
+    "event-sourcing",
+    "typescript",
+    "esm",
+    "postgresql",
+    "mysql",
+    "sqlite",
+    "backend"
+  ],
+  "engines": {
+    "node": ">=20.6.0"
+  },
+  "main": "./build/index.js",
+  "types": "./build/index.d.ts",
+  "exports": {
+    ".": "./build/index.js",
+    "./audit_provider": "./build/providers/audit_provider.js",
+    "./services/main": "./build/services/main.js",
+    "./testing": "./build/src/testing/main.js",
+    "./types": "./build/src/types.js"
+  },
+  "files": [
+    "build",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "npm run check:purity && npm run typecheck && rm -rf build && tsc && npm run copy:stubs",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
+    "prepublishOnly": "npm run build",
+    "copy:stubs": "mkdir -p build/stubs/config && cp stubs/*.stub build/stubs/ && cp stubs/config/*.stub build/stubs/config/",
+    "check:purity": "node scripts/check_purity.mjs",
+    "test": "node --import @poppinss/ts-exec bin/test.ts",
+    "typecheck:build": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@adonisjs/core": "^7.0.0",
+    "@adonisjs/lucid": "^22.0.0"
+  },
+  "dependencies": {
+    "uuid": "^14.0.0"
+  },
+  "devDependencies": {
+    "@adonisjs/core": "^7.3.1",
+    "@adonisjs/lucid": "^22.4.2",
+    "@japa/assert": "^4.2.0",
+    "@japa/runner": "^5.3.0",
+    "@poppinss/ts-exec": "^1.4.4",
+    "@types/luxon": "^3.7.2",
+    "@types/node": "^22.19.1",
+    "better-sqlite3": "^13.0.1",
+    "luxon": "^3.7.2",
+    "typescript": "~5.9.3"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

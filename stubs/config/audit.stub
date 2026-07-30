@@ -1,0 +1,50 @@
+{{{
+  exports({ to: app.configPath('audit.ts') })
+}}}
+import { defineAuditConfig, DatabaseAuditStore } from '@jantstack/adonis-audit'
+
+/**
+ * Configuración del motor de auditoría.
+ *
+ * El modelo es UN store y N sinks, no drivers intercambiables:
+ *
+ *  - El **store** guarda la verdad. Exactamente uno, es el único consultable y
+ *    el único que participa de tus transacciones. Si falla dentro de una,
+ *    revierte el negocio con él — una operación cuyo rastro no pudo escribirse
+ *    no debería darse por buena.
+ *  - Los **sinks** son copias best-effort: SSE, un colector de logs, un SIEM.
+ *    Si uno falla se registra y la vida sigue.
+ */
+export default defineAuditConfig({
+  store: new DatabaseAuditStore(),
+
+  /**
+   * Destinos secundarios. Ejemplo con la salida estándar, que en un contenedor
+   * basta para que el colector del cluster recoja el rastro:
+   *
+   *   import { StdoutAuditSink } from '@jantstack/adonis-audit'
+   *   sinks: [new StdoutAuditSink()],
+   */
+  sinks: [],
+
+  /**
+   * Campos que se eliminan SIEMPRE del snapshot, además de los que el paquete
+   * ya redacta de serie (password, *_token, *_secret, *_hash…).
+   *
+   * Es una segunda red. La primera, y la que debería bastar, es marcar el campo
+   * con `@column({ serializeAs: null })` en el modelo: lo que no sale por tu API
+   * tampoco entra en el rastro.
+   */
+  redact: [],
+
+  /**
+   * Quién está actuando. Lo decides tú porque los guards son tuyos.
+   * Devuelve `{ type, uuid }` donde `type` es el morph del modelo.
+   *
+   *   resolveActor: () => {
+   *     const ctx = HttpContext.get()
+   *     const user = ctx?.auth?.user
+   *     return user ? { type: 'users', uuid: user.uuid } : null
+   *   },
+   */
+})
