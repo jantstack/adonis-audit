@@ -115,12 +115,74 @@ test.group('redacción · objetos', () => {
     assert.propertyVal(out, 'email', 'a@b.c')
   })
 
-  test('no se atraganta con estructuras cíclicas', ({ assert }) => {
+  /**
+   * Una referencia compartida no es un ciclo.
+   *
+   * La protección anticiclos marcaba "ya visitado" en vez de "está en el camino
+   * actual", así que el mismo objeto referenciado dos veces se redactaba la
+   * primera y escapaba intacto la segunda — y la segunda es la que acaba en el
+   * log. Los snapshots del mixin y todo lo que viene de `JSON.parse` son
+   * árboles y no pueden producirlo; una entrada construida a mano con
+   * `activity()`, sí.
+   */
+  test('una referencia compartida se redacta en TODAS sus apariciones', ({ assert }) => {
+    const shared = { api_key: 'sk-live-SECRETO', theme: 'dark' }
+    const out = redact({ primary: shared, backup: shared })
+
+    assert.notInclude(JSON.stringify(out), 'SECRETO')
+    assert.notProperty(out.primary, 'api_key')
+    assert.notProperty(out.backup, 'api_key')
+    assert.propertyVal(out.backup, 'theme', 'dark')
+  })
+
+  test('una referencia compartida dentro de un array tampoco escapa', ({ assert }) => {
+    const shared = { secret: 'SECRETO', name: 'x' }
+    const out = redact({ items: [shared, shared, { name: 'y' }] })
+
+    assert.notInclude(JSON.stringify(out), 'SECRETO')
+    assert.lengthOf(out.items, 3)
+  })
+
+  /**
+   * Los tres bordes donde la redacción se rinde deben fallar CERRADOS.
+   *
+   * Devolver el valor sin inspeccionar sería fallar abierto justo donde alguien
+   * escondería algo — y era el comportamiento inicial: un secreto por debajo del
+   * límite de profundidad salía entero.
+   */
+  test('lo que no se puede inspeccionar no se emite: profundidad', ({ assert }) => {
+    let deep: any = { api_key: 'SECRETO-AL-FONDO' }
+    for (let i = 0; i < 20; i++) deep = { nivel: deep }
+
+    const out = redact(deep)
+    assert.notInclude(JSON.stringify(out), 'SECRETO-AL-FONDO')
+    assert.include(JSON.stringify(out), 'no inspeccionado')
+  })
+
+  test('lo que no se puede inspeccionar no se emite: ciclo', ({ assert }) => {
     const cycle: any = { name: 'raíz', password: 'x' }
     cycle.self = cycle
+
     assert.doesNotThrow(() => redact(cycle))
     const out = redact(cycle)
+
     assert.notProperty(out, 'password')
+    assert.propertyVal(out, 'name', 'raíz')
+    // Y el resultado es serializable: el `prepare` del modelo hace
+    // JSON.stringify, que sobre un ciclo lanzaría DENTRO de la transacción.
+    assert.doesNotThrow(() => JSON.stringify(out))
+  })
+
+  test('un grafo denso no cuesta una petición', ({ assert }) => {
+    let node: any = { hoja: true, api_key: 'SECRETO' }
+    for (let i = 0; i < 14; i++) node = { a: node, b: node, c: node }
+
+    const started = Date.now()
+    const out = redact(node)
+    const elapsed = Date.now() - started
+
+    assert.notInclude(JSON.stringify(out), 'SECRETO')
+    assert.isBelow(elapsed, 250, 'el techo de nodos debe acotar el coste')
   })
 
   test('respeta valores no planos sin destruirlos', ({ assert }) => {

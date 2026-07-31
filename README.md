@@ -35,6 +35,11 @@ está en la primera capa. Una columna `json` llamada `settings` es legítimament
 campo en sí no es secreto, así que nadie le pone `serializeAs: null`— y su nombre no casa con
 ninguna regla. Sin recorrer, un `settings.api_key` atraviesa **las dos** redes.
 
+El recorrido tiene tres topes —profundidad 12, ciclos y un techo de 10 000 nodos— y los tres **fallan
+cerrados**: lo que no se puede inspeccionar se sustituye por `[audit: no inspeccionado]` en vez de
+emitirse tal cual. Rendirse devolviendo el valor sería fallar abierto justo donde alguien escondería
+algo, y el marcador deja constancia del recorte en lugar de truncar en silencio.
+
 Lo que **no** cubre, dicho claramente: la redacción es por *nombre de campo*. Un secreto interpolado
 dentro de un texto libre —la `description` de un evento, el `describe()` de una transición— pasa sin
 tocarse. Esos campos los escribes tú; trátalos como salida pública.

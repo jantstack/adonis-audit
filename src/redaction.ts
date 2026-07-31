@@ -92,6 +92,29 @@ export function isRedactedFieldName(name: string, extra: (string | RegExp)[] = [
  */
 const MAX_DEPTH = 12
 
+/**
+ * Techo de nodos por entrada. La profundidad sola no acota el coste: un grafo
+ * denso de referencias compartidas se re-recorre por cada camino, y 3 hijos
+ * compartidos por 12 niveles son medio millón de visitas.
+ */
+const MAX_NODES = 10_000
+
+/**
+ * Lo que se deja en lugar de un valor que NO se pudo inspeccionar.
+ *
+ * Los tres bordes —demasiado hondo, ciclo, presupuesto agotado— fallan
+ * CERRADOS. Devolver el valor sin inspeccionar sería fallar abierto justo donde
+ * la redacción se rinde, que es precisamente donde alguien escondería algo. Y
+ * en el caso del ciclo hay además un motivo mecánico: el `prepare` del modelo
+ * hace `JSON.stringify`, que sobre una estructura cíclica lanza — dentro de una
+ * transacción, eso tumbaría la operación de negocio por un problema de formato.
+ *
+ * Se marca en vez de borrarse porque aquí el hueco no revela nada sobre un
+ * secreto: dice que había un contenedor y que no se pudo mirar dentro. Un log
+ * que recorta en silencio miente sobre su propia completitud.
+ */
+const UNINSPECTED = '[audit: no inspeccionado]'
+
 /** Solo se desciende a objetos planos y arrays: un DateTime o un Buffer se dejan intactos. */
 function isPlainContainer(value: unknown): boolean {
   if (Array.isArray(value)) return true
@@ -118,39 +141,61 @@ export function redact<T extends Record<string, any> | null | undefined>(
   extra: (string | RegExp)[] = []
 ): T {
   if (!state || typeof state !== 'object') return state
-  return walk(state, extra, 0, new WeakSet()) as T
+  return walk(state, extra, 0, new Set<object>(), { left: MAX_NODES }) as T
 }
 
-function walk(value: any, extra: (string | RegExp)[], depth: number, seen: WeakSet<object>): any {
+/**
+ * `path` contiene los contenedores del camino ACTUAL de recursión, no todos los
+ * ya visitados. La distinción importa: un objeto referenciado dos veces no es un
+ * ciclo, y tratarlo como tal lo redactaba en su primera aparición y lo dejaba
+ * intacto en la segunda — que es la que acaba en el log. Por eso se añade antes
+ * de bajar a los hijos y se quita al subir.
+ *
+ * El coste de re-recorrer una referencia compartida está acotado por MAX_DEPTH.
+ */
+function walk(
+  value: any,
+  extra: (string | RegExp)[],
+  depth: number,
+  path: Set<object>,
+  budget: { left: number }
+): any {
   if (!isPlainContainer(value)) return value
-  // Ciclo o demasiado hondo: se devuelve tal cual en vez de recursar sin fin.
-  // Un `activity()` construido a mano puede traer referencias circulares que un
-  // JSON.parse nunca produciría.
-  if (depth >= MAX_DEPTH || seen.has(value)) return value
-  seen.add(value)
 
-  if (Array.isArray(value)) {
-    let touched = false
-    const out = value.map((item) => {
-      const next = walk(item, extra, depth + 1, seen)
-      if (next !== item) touched = true
-      return next
-    })
-    return touched ? out : value
-  }
+  // Los tres bordes en los que no se puede garantizar nada sobre el contenido.
+  // Un ciclo VERDADERO corta aquí; una referencia compartida no, porque `path`
+  // solo contiene el camino actual.
+  if (depth >= MAX_DEPTH || path.has(value) || budget.left <= 0) return UNINSPECTED
 
-  let touched = false
-  const out: Record<string, any> = {}
-  for (const [key, item] of Object.entries(value)) {
-    if (isRedactedFieldName(key, extra)) {
-      touched = true
-      continue
+  budget.left -= 1
+  path.add(value)
+
+  try {
+    if (Array.isArray(value)) {
+      let touched = false
+      const out = value.map((item) => {
+        const next = walk(item, extra, depth + 1, path, budget)
+        if (next !== item) touched = true
+        return next
+      })
+      return touched ? out : value
     }
-    const next = walk(item, extra, depth + 1, seen)
-    if (next !== item) touched = true
-    out[key] = next
-  }
 
-  // Devolver el mismo objeto si no cambió nada evita copiar en el caso común.
-  return touched ? out : value
+    let touched = false
+    const out: Record<string, any> = {}
+    for (const [key, item] of Object.entries(value)) {
+      if (isRedactedFieldName(key, extra)) {
+        touched = true
+        continue
+      }
+      const next = walk(item, extra, depth + 1, path, budget)
+      if (next !== item) touched = true
+      out[key] = next
+    }
+
+    // Devolver el mismo objeto si no cambió nada evita copiar en el caso común.
+    return touched ? out : value
+  } finally {
+    path.delete(value)
+  }
 }
