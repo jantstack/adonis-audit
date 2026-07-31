@@ -87,6 +87,49 @@ test.group('redacción · objetos', () => {
     assert.isUndefined(redact(undefined))
   })
 
+  /**
+   * El agujero que hace falsa la promesa del paquete si no se cierra.
+   *
+   * Una columna `settings` de tipo json es legítimamente serializable —el campo
+   * en sí no es secreto, así que nadie le pone `serializeAs: null`— y su nombre
+   * no está en ninguna lista. Las DOS redes fallan a la vez, y el secreto acaba
+   * en claro en la tabla que, según el propio diseño, tiene más lectores y más
+   * retención que la original.
+   */
+  test('alcanza los secretos anidados en columnas JSON', ({ assert }) => {
+    const out = redact({
+      email: 'a@b.c',
+      settings: { api_key: 'sk-live-SECRETO', theme: 'dark' },
+      integrations: [
+        { name: 'stripe', secret_key: 'whsec_SECRETO' },
+        { name: 'plano', url: 'https://x' },
+      ],
+      deep: { a: { b: { c: { password: 'SECRETO' } } } },
+    })
+
+    assert.notInclude(JSON.stringify(out), 'SECRETO')
+    // Y lo no sensible del mismo objeto sobrevive: se recorta lo justo.
+    assert.propertyVal(out.settings, 'theme', 'dark')
+    assert.propertyVal(out.integrations[0], 'name', 'stripe')
+    assert.lengthOf(out.integrations, 2)
+    assert.propertyVal(out, 'email', 'a@b.c')
+  })
+
+  test('no se atraganta con estructuras cíclicas', ({ assert }) => {
+    const cycle: any = { name: 'raíz', password: 'x' }
+    cycle.self = cycle
+    assert.doesNotThrow(() => redact(cycle))
+    const out = redact(cycle)
+    assert.notProperty(out, 'password')
+  })
+
+  test('respeta valores no planos sin destruirlos', ({ assert }) => {
+    const date = new Date('2026-01-01')
+    const out = redact({ when: date, nested: { when: date } })
+    assert.strictEqual(out.when, date)
+    assert.strictEqual((out.nested as any).when, date)
+  })
+
   test('conserva valores falsy que sí importan', ({ assert }) => {
     const out = redact({ isActive: false, count: 0, note: '' })
     assert.propertyVal(out, 'isActive', false)

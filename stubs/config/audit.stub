@@ -41,10 +41,21 @@ export default defineAuditConfig({
    * Quién está actuando. Lo decides tú porque los guards son tuyos.
    * Devuelve `{ type, uuid }` donde `type` es el morph del modelo.
    *
+   * El contexto lo puebla `AuditContextMiddleware`, que `configure` registró en
+   * el stack del router. Usa `AuditContext.current()` y NO el `HttpContext.get()`
+   * de AdonisJS: ese depende de `useAsyncLocalStorage`, que viene apagado por
+   * defecto y, sin habilitar, devuelve `null` sin avisar — todos tus eventos
+   * quedarían sin actor y nada te lo diría.
+   *
+   *   import { AuditContext } from '@jantstack/adonis-audit'
+   *
    *   resolveActor: () => {
-   *     const ctx = HttpContext.get()
-   *     const user = ctx?.auth?.user
-   *     return user ? { type: 'users', uuid: user.uuid } : null
+   *     const ctx: any = AuditContext.current()?.ctx
+   *     if (!ctx) return null                     // jobs, comandos ace, seeders
+   *     const user = ctx.auth?.user
+   *     if (!user) return null
+   *     const guard = ctx.auth?.authenticatedViaGuard
+   *     return { type: guard === 'admins' ? 'admins' : 'users', uuid: user.uuid }
    *   },
    */
 })

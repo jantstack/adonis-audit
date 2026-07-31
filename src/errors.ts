@@ -33,6 +33,24 @@ export class AuditStoreNotReadableError extends Exception {
   }
 }
 
+/**
+ * Alguien intentó modificar o borrar una entrada ya escrita.
+ *
+ * El rastro es de solo-inserción: una auditoría que se puede reescribir no
+ * prueba nada. Se lanza en vez de ignorarse para que el intento sea visible.
+ */
+export class ImmutableAuditRecordError extends Exception {
+  static status = 500
+  static code = 'E_AUDIT_RECORD_IMMUTABLE'
+
+  constructor(action: string, uuid: string) {
+    super(
+      `No se puede ${action} la entrada de auditoría ${uuid}: el rastro es de solo-inserción. ` +
+        `Si necesitas anular un evento, registra uno nuevo que lo compense.`
+    )
+  }
+}
+
 /** El modelo participa en auditoría polimórfica pero no declara su morph. */
 export class MissingMorphNameError extends Exception {
   static status = 500

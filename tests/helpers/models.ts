@@ -42,6 +42,12 @@ export class TestAccount extends compose(BaseModel, hasUuid, auditable({ eventPr
   @column({ columnName: 'is_active' })
   declare isActive: boolean
 
+  @column({
+    prepare: (v: any) => (v == null ? v : JSON.stringify(v)),
+    consume: (v: unknown) => (typeof v === 'string' ? JSON.parse(v) : v),
+  })
+  declare settings: Record<string, any> | null
+
   @column.dateTime({ autoCreate: true, columnName: 'created_at' })
   declare createdAt: DateTime
 

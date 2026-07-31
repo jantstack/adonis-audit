@@ -1,6 +1,7 @@
-import { BaseModel, column, scope } from '@adonisjs/lucid/orm'
+import { BaseModel, beforeDelete, beforeUpdate, column, scope } from '@adonisjs/lucid/orm'
 import { DateTime } from 'luxon'
 import { hasUuid } from '../traits/has_uuid.js'
+import { ImmutableAuditRecordError } from '../errors.js'
 
 /**
  * El registro de auditoría.
@@ -75,6 +76,30 @@ export default class ActivityLog extends hasUuid(BaseModel) {
 
   @column.dateTime({ autoCreate: true, autoUpdate: true })
   declare updatedAt: DateTime
+
+  /**
+   * El rastro es de solo-inserción, y estos dos hooks lo defienden desde dentro
+   * de la aplicación.
+   *
+   * Sin ellos, `ActivityLog` es un modelo Lucid normal y cualquier código
+   * —propio o de un paquete de terceros— puede reescribir la historia con un
+   * `merge().save()` sin dejar señal de que lo hizo. Para un paquete que vende
+   * auditoría, permitirlo es contradecir el producto.
+   *
+   * Esto es resistencia, no garantía: `ActivityLog.query().delete()` va por el
+   * query builder y no dispara hooks (a propósito — es como los tests limpian).
+   * El endurecimiento de verdad se hace en la base de datos, revocando UPDATE y
+   * DELETE al rol de la aplicación; el README lo documenta.
+   */
+  @beforeUpdate()
+  static preventUpdate(row: ActivityLog) {
+    throw new ImmutableAuditRecordError('actualizar', row.uuid)
+  }
+
+  @beforeDelete()
+  static preventDelete(row: ActivityLog) {
+    throw new ImmutableAuditRecordError('borrar', row.uuid)
+  }
 
   /** Diff con shape `{ campo: { oldValue, newValue } }`. */
   changes(): Record<string, { oldValue: any; newValue: any }> {

@@ -129,6 +129,38 @@ test.group('auditable() · auditable ⊆ serializable', (group) => {
     assert.isNull(updated)
   })
 
+  /**
+   * El caso completo, de punta a punta, por el camino que pisa un consumidor
+   * real: una columna `json` que nadie marcó como sensible —porque no lo es—
+   * con un secreto dentro.
+   *
+   * Ni `serializeAs: null` (la columna debe salir por la API) ni la lista de
+   * nombres (`settings` no es sospechoso) lo detienen. Solo lo detiene que la
+   * redacción recorra en profundidad.
+   */
+  test('un secreto anidado en una columna JSON no llega al rastro', async ({ assert }) => {
+    const account = await TestAccount.create({
+      email: 'nested@example.com',
+      password: 'x',
+      isActive: true,
+      settings: { theme: 'dark', api_key: 'sk-live-FUGA', nested: { client_secret: 'cs-FUGA' } },
+    })
+
+    const created = await ActivityLog.query().where('event', 'account.created').firstOrFail()
+    assert.notInclude(JSON.stringify(created.current), 'FUGA')
+    // Lo no sensible de la misma columna sobrevive: se recorta lo justo.
+    assert.equal((created.current as any).settings.theme, 'dark')
+
+    account.settings = { theme: 'light', api_key: 'sk-live-ROTADA' }
+    await account.save()
+
+    const updated = await ActivityLog.query().where('event', 'account.updated').firstOrFail()
+    const dump = JSON.stringify({ current: updated.current, previous: updated.previous })
+    assert.notInclude(dump, 'FUGA')
+    assert.notInclude(dump, 'ROTADA')
+    assert.equal((updated.current as any).settings.theme, 'light')
+  })
+
   test('la redacción se aplica incluso sobre un toLog() explícito', async ({ assert }) => {
     await TestDocument.create({ title: 'Informe', body: 'contenido' })
 

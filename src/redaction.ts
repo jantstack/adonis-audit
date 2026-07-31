@@ -86,27 +86,71 @@ export function isRedactedFieldName(name: string, extra: (string | RegExp)[] = [
 }
 
 /**
- * Elimina —no enmascara— los campos sensibles.
+ * Profundidad máxima de recorrido. Un log de auditoría con estructuras más
+ * hondas que esto tiene un problema peor que la redacción; el límite existe
+ * para que un objeto patológico no cueste una petición.
+ */
+const MAX_DEPTH = 12
+
+/** Solo se desciende a objetos planos y arrays: un DateTime o un Buffer se dejan intactos. */
+function isPlainContainer(value: unknown): boolean {
+  if (Array.isArray(value)) return true
+  if (value === null || typeof value !== 'object') return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+/**
+ * Elimina —no enmascara— los campos sensibles, **a cualquier profundidad**.
+ *
+ * Recorre porque el agujero real no está en la primera capa: una columna `json`
+ * llamada `settings` es legítimamente serializable (el campo en sí no es
+ * secreto, así que nadie le pone `serializeAs: null`) y su nombre no casa con
+ * ninguna regla. Sin recorrer, un `settings.api_key` atraviesa las DOS redes y
+ * acaba en claro en la tabla de más retención y más lectores del sistema.
  *
  * Se borran en vez de sustituirse por `'[REDACTED]'` a propósito: un marcador
- * confirmaría que el campo existe y cambió, que ya es más información de la que
- * un log de auditoría necesita filtrar sobre un secreto.
+ * confirmaría que el campo existe y cambió, que ya es más de lo que un log
+ * necesita filtrar sobre un secreto.
  */
 export function redact<T extends Record<string, any> | null | undefined>(
   state: T,
   extra: (string | RegExp)[] = []
 ): T {
   if (!state || typeof state !== 'object') return state
+  return walk(state, extra, 0, new WeakSet()) as T
+}
+
+function walk(value: any, extra: (string | RegExp)[], depth: number, seen: WeakSet<object>): any {
+  if (!isPlainContainer(value)) return value
+  // Ciclo o demasiado hondo: se devuelve tal cual en vez de recursar sin fin.
+  // Un `activity()` construido a mano puede traer referencias circulares que un
+  // JSON.parse nunca produciría.
+  if (depth >= MAX_DEPTH || seen.has(value)) return value
+  seen.add(value)
+
+  if (Array.isArray(value)) {
+    let touched = false
+    const out = value.map((item) => {
+      const next = walk(item, extra, depth + 1, seen)
+      if (next !== item) touched = true
+      return next
+    })
+    return touched ? out : value
+  }
 
   let touched = false
   const out: Record<string, any> = {}
-  for (const [key, value] of Object.entries(state)) {
+  for (const [key, item] of Object.entries(value)) {
     if (isRedactedFieldName(key, extra)) {
       touched = true
       continue
     }
-    out[key] = value
+    const next = walk(item, extra, depth + 1, seen)
+    if (next !== item) touched = true
+    out[key] = next
   }
 
-  return (touched ? out : state) as T
+  // Devolver el mismo objeto si no cambió nada evita copiar en el caso común.
+  return touched ? out : value
 }

@@ -103,6 +103,59 @@ test.group('AuditManager · asimetría store/sink', (group) => {
   })
 })
 
+test.group('ActivityLog · el rastro es de solo-inserción', (group) => {
+  group.each.setup(async () => {
+    await ActivityLog.query().delete()
+  })
+
+  test('no se puede reescribir una entrada ya guardada', async ({ assert }) => {
+    const manager = new AuditManager({ store: new DatabaseAuditStore() })
+    await manager.write(entryFixture({ event: 'inmutable.test' }))
+
+    const row = await ActivityLog.query().where('event', 'inmutable.test').firstOrFail()
+    row.description = 'historia reescrita'
+
+    await assert.rejects(() => row.save(), /solo-inserción/)
+
+    // Y en disco sigue lo original.
+    const fresh = await ActivityLog.findOrFail(row.uuid)
+    assert.equal(fresh.description, 'Entrada de contrato')
+  })
+
+  test('no se puede borrar una entrada ya guardada', async ({ assert }) => {
+    const manager = new AuditManager({ store: new DatabaseAuditStore() })
+    await manager.write(entryFixture({ event: 'inmutable.delete' }))
+
+    const row = await ActivityLog.query().where('event', 'inmutable.delete').firstOrFail()
+    await assert.rejects(() => row.delete(), /solo-inserción/)
+
+    assert.isNotNull(await ActivityLog.find(row.uuid))
+  })
+
+  /**
+   * El límite honesto de esta defensa: el query builder no dispara hooks de
+   * modelo. Se documenta con un test para que nadie confunda "resistencia
+   * dentro de la app" con "garantía" — esa se consigue revocando UPDATE y
+   * DELETE al rol de la aplicación en la base de datos.
+   */
+  test('el query builder SÍ puede borrar: la garantía real es de la base de datos', async ({
+    assert,
+  }) => {
+    const manager = new AuditManager({ store: new DatabaseAuditStore() })
+    await manager.write(entryFixture({ event: 'purga' }))
+
+    await ActivityLog.query().where('event', 'purga').delete()
+
+    assert.equal(
+      await ActivityLog.query()
+        .where('event', 'purga')
+        .count('* as total')
+        .then((r) => Number(r[0].$extras.total)),
+      0
+    )
+  })
+})
+
 test.group('AuditManager · transaccionalidad', (group) => {
   group.each.setup(async () => {
     await ActivityLog.query().delete()

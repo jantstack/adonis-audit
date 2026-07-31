@@ -51,6 +51,10 @@ export async function createAuditSchema(db: Database): Promise<void> {
     // `auditable ⊆ serializable`.
     table.string('internal_notes').nullable()
     table.string('refresh_token').nullable()
+    // Columna json legítimamente serializable: el campo NO es secreto, así que
+    // nadie le pone serializeAs: null, y su nombre no casa con ninguna regla.
+    // Es donde un secreto anidado atraviesa las dos redes si redact no recorre.
+    table.json('settings').nullable()
     table.boolean('is_active').notNullable().defaultTo(true)
     table.timestamp('created_at')
     table.timestamp('updated_at')

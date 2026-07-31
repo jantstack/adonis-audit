@@ -14,6 +14,12 @@ export async function configure(command: Configure) {
     rcFile.addProvider('@jantstack/adonis-audit/audit_provider')
   })
 
+  // Sin este middleware el AsyncLocalStorage nunca se puebla y los eventos
+  // quedan sin actor EN SILENCIO, que es la peor forma de fallar aquí.
+  await codemods.registerMiddleware('router', [
+    { path: '@jantstack/adonis-audit/audit_context_middleware' },
+  ])
+
   await codemods.makeUsingStub(stubsRoot, 'config/audit.stub', {})
 
   await codemods.makeUsingStub(stubsRoot, 'migration.stub', {

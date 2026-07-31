@@ -30,6 +30,15 @@ Este paquete aplica la misma frontera a las dos rutas, y encima añade una segun
 porque el fallo realista no es olvidar `toLog()`, es añadir una columna `refresh_token` seis meses
 después y no acordarse.
 
+La segunda red **recorre en profundidad**, y eso importa más de lo que parece: el agujero real no
+está en la primera capa. Una columna `json` llamada `settings` es legítimamente serializable —el
+campo en sí no es secreto, así que nadie le pone `serializeAs: null`— y su nombre no casa con
+ninguna regla. Sin recorrer, un `settings.api_key` atraviesa **las dos** redes.
+
+Lo que **no** cubre, dicho claramente: la redacción es por *nombre de campo*. Un secreto interpolado
+dentro de un texto libre —la `description` de un evento, el `describe()` de una transición— pasa sin
+tocarse. Esos campos los escribes tú; trátalos como salida pública.
+
 ---
 
 ## Arquitectura: un store + N sinks
@@ -153,6 +162,22 @@ relleno: que la suite de contrato pase contra él es lo que demuestra que el con
 implementación de la base de datos con otro nombre.
 
 ---
+
+## El rastro es de solo-inserción
+
+`ActivityLog` rechaza `save()` y `delete()` sobre una fila existente: una auditoría que se puede
+reescribir no prueba nada.
+
+Eso es **resistencia dentro de la aplicación, no una garantía**. El query builder no dispara hooks
+de modelo, así que `ActivityLog.query().delete()` sigue funcionando — a propósito, es como se purga
+y como limpian los tests. La garantía de verdad se pone en la base de datos:
+
+```sql
+REVOKE UPDATE, DELETE ON activity_logs FROM mi_rol_de_aplicacion;
+```
+
+Si necesitas anular un evento, registra uno nuevo que lo compense. Esa es la forma correcta en un
+libro de solo-inserción, y deja constancia de la anulación.
 
 ## Compatibilidad
 
