@@ -156,7 +156,7 @@ test.group('redacción · objetos', () => {
 
     const out = redact(deep)
     assert.notInclude(JSON.stringify(out), 'SECRETO-AL-FONDO')
-    assert.include(JSON.stringify(out), 'no inspeccionado')
+    assert.include(JSON.stringify(out), 'not inspected')
   })
 
   test('lo que no se puede inspeccionar no se emite: ciclo', ({ assert }) => {

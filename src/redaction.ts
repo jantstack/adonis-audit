@@ -113,7 +113,7 @@ const MAX_NODES = 10_000
  * secreto: dice que había un contenedor y que no se pudo mirar dentro. Un log
  * que recorta en silencio miente sobre su propia completitud.
  */
-const UNINSPECTED = '[audit: no inspeccionado]'
+const UNINSPECTED = '[audit: not inspected]'
 
 /** Solo se desciende a objetos planos y arrays: un DateTime o un Buffer se dejan intactos. */
 function isPlainContainer(value: unknown): boolean {

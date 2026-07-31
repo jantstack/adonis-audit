@@ -1,8 +1,8 @@
 # @jantstack/adonis-audit
 
-Motor de auditoría para **AdonisJS 7 + Lucid**: un store transaccional, N sinks best-effort, un
-mixin CRUD para modelos, actores y entidades polimórficos, y un snapshot seguro por defecto donde
-**lo que ocultas de tu API tampoco entra en el rastro**.
+Audit trail engine for **AdonisJS 7 + Lucid**: one transactional store, N best-effort sinks, a Lucid
+CRUD mixin, polymorphic actors and entities, and a safe-by-default snapshot where **what you hide
+from your API never reaches the trail**.
 
 ```bash
 npm i @jantstack/adonis-audit
@@ -12,75 +12,76 @@ node ace migration:run
 
 ---
 
-## La idea en una línea
+## The idea in one line
 
-**auditable ⊆ serializable.** Un campo marcado con `@column({ serializeAs: null })` —el equivalente
-en Lucid al `$hidden` de Eloquent— no sale por tu API *y tampoco llega al log de auditoría*. Una
-declaración, hecha donde ya estabas pensando en qué es sensible, con dos efectos.
+**auditable ⊆ serializable.** A field marked `@column({ serializeAs: null })` — Lucid's equivalent of
+Eloquent's `$hidden` — stays out of your API *and* out of the audit log. One declaration, made where
+you were already thinking about what is sensitive, with two effects.
 
-Suena a detalle y no lo es. La implementación ingenua de un mixin de auditoría lee `model.$attributes`,
-que es la copia que va **hacia la base de datos** — una capa por debajo de donde `serializeAs` actúa.
-El resultado es un modelo protegido en su JSON y desprotegido en su rastro, que es justo donde el dato
-dura más y donde más gente puede leerlo. Y el caso peor no es crear, es **actualizar**: un cambio de
-contraseña deja registrados el hash viejo y el nuevo, permanentemente, sobreviviendo incluso al borrado
-de la cuenta.
+That sounds like a detail and isn't. The naive audit mixin reads `model.$attributes`, which is the
+copy headed **towards the database** — one layer below where `serializeAs` acts. The result is a model
+protected in its JSON and unprotected in its trail, which is exactly where the data lives longest and
+where the most people can read it. And the worst case isn't creating, it's **updating**: a password
+change records both the old hash and the new one, permanently, surviving even the deletion of the
+account.
 
-Este paquete aplica la misma frontera a las dos rutas, y encima añade una segunda red por nombre
-(`password`, `*_token`, `*_secret`, `*_hash`…) que se aplica **incluso sobre un `toLog()` explícito** —
-porque el fallo realista no es olvidar `toLog()`, es añadir una columna `refresh_token` seis meses
-después y no acordarse.
+This package applies the same boundary to both paths, and adds a second net by field name
+(`password`, `*_token`, `*_secret`, `*_hash`…) that applies **even on top of an explicit `toLog()`** —
+because the realistic failure isn't forgetting `toLog()`, it's adding a `refresh_token` column six
+months later and not remembering.
 
-La segunda red **recorre en profundidad**, y eso importa más de lo que parece: el agujero real no
-está en la primera capa. Una columna `json` llamada `settings` es legítimamente serializable —el
-campo en sí no es secreto, así que nadie le pone `serializeAs: null`— y su nombre no casa con
-ninguna regla. Sin recorrer, un `settings.api_key` atraviesa **las dos** redes.
+That second net **walks deep**, and this matters more than it appears: the real hole isn't in the first
+layer. A `json` column named `settings` is legitimately serializable — the field itself isn't a secret,
+so nobody marks it `serializeAs: null` — and its name matches no rule. Without walking, a
+`settings.api_key` slips through **both** nets.
 
-El recorrido tiene tres topes —profundidad 12, ciclos y un techo de 10 000 nodos— y los tres **fallan
-cerrados**: lo que no se puede inspeccionar se sustituye por `[audit: no inspeccionado]` en vez de
-emitirse tal cual. Rendirse devolviendo el valor sería fallar abierto justo donde alguien escondería
-algo, y el marcador deja constancia del recorte en lugar de truncar en silencio.
+The walk has three ceilings — depth 12, cycles, and a 10,000-node budget — and all three **fail
+closed**: whatever cannot be inspected is replaced by `[audit: not inspected]` rather than emitted
+as-is. Giving up by returning the value would mean failing open exactly where someone would hide
+something, and the marker records the truncation instead of silently dropping it.
 
-Lo que **no** cubre, dicho claramente: la redacción es por *nombre de campo*. Un secreto interpolado
-dentro de un texto libre —la `description` de un evento, el `describe()` de una transición— pasa sin
-tocarse. Esos campos los escribes tú; trátalos como salida pública.
+What it does **not** cover, stated plainly: redaction is by *field name*. A secret interpolated into
+free text — an event's `description`, a transition's `describe()` — passes through untouched. You
+write those fields; treat them as public output.
 
 ---
 
-## Arquitectura: un store + N sinks
+## Architecture: one store + N sinks
 
-No son drivers intercambiables. La auditoría es un flujo *append-only* y en la práctica quieres varios
-destinos a la vez: la tabla para consultar, un SIEM para cumplimiento, stdout para el colector.
+These are not interchangeable drivers. Auditing is an *append-only* stream and in practice you want
+several destinations at once: the table to query, a SIEM for compliance, stdout for the collector.
 
 ```
 audit.log(...)
-   ├─→ store   exactamente uno · el consultable · honra tu transacción
-   └─→ sinks[] cero o más · best-effort · nunca reciben trx
+   ├─→ store   exactly one · the queryable one · honours your transaction
+   └─→ sinks[] zero or more · best-effort · never receive a trx
 ```
 
-Los dos niveles tienen **criticidad distinta, y esa es toda la arquitectura**:
+The two levels have **different criticality, and that is the whole architecture**:
 
-| | si falla |
+| | on failure |
 |---|---|
-| **store** | el error **propaga**. Dentro de una transacción, revierte el negocio con él: una operación cuyo rastro no pudo escribirse no debería darse por buena. |
-| **sink** | se registra y la vida sigue. Un colector de logs caído no puede tumbar un login. |
+| **store** | the error **propagates**. Inside a transaction it rolls the business back with it: an operation whose trail could not be written should not be taken as done. |
+| **sink** | logged, and life goes on. A downed log collector must not take down a login. |
 
-Mezclar ambos niveles es cómo se pierden rastros sin que nadie se entere.
+Blurring the two levels is how trails get lost without anyone noticing.
 
-### Dos asimetrías explícitas en el contrato
+### Two asymmetries made explicit in the contract
 
-**Transaccionalidad.** `AuditStore.supportsTransactions` es parte del contrato. Pasarle una `trx` a un
-store que no la soporta **lanza** en vez de descartarla en silencio — devolver un "ok" sin dar la
-atomicidad que se pidió es la forma más dañina de fallar en auditoría, porque el rastro *parece* existir.
+**Transactionality.** `AuditStore.supportsTransactions` is part of the contract. Handing a `trx` to a
+store that doesn't support it **throws** instead of silently discarding it — returning an "ok" without
+delivering the atomicity that was asked for is the most damaging way to fail at auditing, because the
+trail *appears* to exist.
 
-**Lectura.** *Append* lo cumplen todos; *query* no. Por eso `AuditReader` es una capacidad opcional y
-separada, y el provider avisa **al arrancar** si tu store no sabe leer — no en la primera petición al
-endpoint de historial.
+**Reading.** Every store can *append*; not every store can *query*. That's why `AuditReader` is a
+separate, optional capability, and the provider warns **at boot** if your store cannot read — not on
+the first request to your history endpoint.
 
 ---
 
-## Uso
+## Usage
 
-### El mixin
+### The mixin
 
 ```ts
 import { compose } from '@adonisjs/core/helpers'
@@ -89,15 +90,15 @@ import { auditable } from '@jantstack/adonis-audit'
 export default class Invoice extends compose(BaseModel, auditable({ eventPrefix: 'invoice' })) {
   @column() declare total: number
 
-  // No sale por la API ⇒ no entra en el rastro. Sin más ceremonia.
+  // Not in the API ⇒ not in the trail. No further ceremony.
   @column({ serializeAs: null }) declare internalMargin: number
 }
 ```
 
-Emite `invoice.created`, `invoice.updated` (solo con los campos que cambiaron) e `invoice.deleted`.
-Si el modelo está en una transacción, el rastro participa de ella.
+Emits `invoice.created`, `invoice.updated` (only the fields that changed) and `invoice.deleted`. If
+the model is inside a transaction, the trail takes part in it.
 
-**Transiciones** para no quedarte con diffs anónimos:
+**Transitions**, so you don't end up with anonymous diffs:
 
 ```ts
 auditable({
@@ -109,48 +110,60 @@ auditable({
 })
 ```
 
-### Eventos a mano
+### Manual events
 
 ```ts
 import audit from '@jantstack/adonis-audit/services/main'
 
 await audit.log('org.archived', organization, {
   previous: { archived: false },
-  trx,                       // participa de tu transacción
+  trx,                       // takes part in your transaction
 })
 
-// `actor: null` explícito ≠ omitirlo. Un login fallido no tiene actor, y eso ES el dato.
+// An explicit `actor: null` ≠ omitting it. A failed login has no actor, and that IS the data.
 await audit.log('auth.login_failed', null, { actor: null, description: email })
 ```
 
 ### `config/audit.ts`
 
 ```ts
+import { AuditContext, defineAuditConfig, DatabaseAuditStore } from '@jantstack/adonis-audit'
+
 export default defineAuditConfig({
   store: new DatabaseAuditStore(),
   sinks: [new StdoutAuditSink()],
-  redact: ['salaryBand', /^interno_/],
+  redact: ['salaryBand', /^internal_/],
+
   resolveActor: () => {
-    const user = HttpContext.get()?.auth?.user
-    return user ? { type: 'users', uuid: user.uuid } : null
+    const ctx: any = AuditContext.current()?.ctx
+    if (!ctx) return null                    // jobs, ace commands, seeders
+    const user = ctx.auth?.user
+    if (!user) return null
+    const guard = ctx.auth?.authenticatedViaGuard
+    return { type: guard === 'admins' ? 'admins' : 'users', uuid: user.uuid }
   },
 })
 ```
 
-`resolveActor` lo aportas tú porque los guards son tuyos: el paquete no sabe si tienes `users`,
-`admins`, `integrations` o cualquier otra cosa.
+`resolveActor` is yours to supply because the guards are yours: the package has no idea whether you
+have `users`, `admins`, `integrations` or something else entirely.
+
+Use `AuditContext.current()` and **not** AdonisJS's `HttpContext.get()`. The latter depends on
+`useAsyncLocalStorage`, which ships disabled — and without it, it returns `null` with no warning, so
+every event would end up with no actor and nothing would tell you. The package's own context is
+populated by `AuditContextMiddleware`, which `configure` registers in the router stack for you.
 
 ---
 
-## Escribir tu propio store
+## Writing your own store
 
-Implementa `AuditStore` y, si sabes consultar, también `AuditReader`. Después **júzgalo con el mismo
-juez** que los que trae el paquete:
+Implement `AuditStore` and, if it can query, `AuditReader` too. Then **judge it with the same judge**
+as the ones that ship with the package:
 
 ```ts
 import { runAuditStoreContract } from '@jantstack/adonis-audit/testing'
 
-test.group('mi store de ClickHouse', () => {
+test.group('my ClickHouse store', () => {
   runAuditStoreContract({
     test,
     makeStore: () => new ClickHouseAuditStore(),
@@ -159,39 +172,39 @@ test.group('mi store de ClickHouse', () => {
 })
 ```
 
-La suite es deliberadamente asimétrica: los casos de lectura se saltan solos si tu store no implementa
-`AuditReader`, y ese salto se anuncia — "no falló" no debe confundirse con "cumple".
+The suite is deliberately asymmetric: the read cases skip themselves if your store doesn't implement
+`AuditReader`, and that skip is announced — "didn't fail" must not be mistaken for "complies".
 
-Incluidos: `DatabaseAuditStore` (transaccional y consultable) y `NullAuditStore`. El segundo no es
-relleno: que la suite de contrato pase contra él es lo que demuestra que el contrato es real y no la
-implementación de la base de datos con otro nombre.
+Included: `DatabaseAuditStore` (transactional and queryable) and `NullAuditStore`. The second is not
+filler: the contract suite passing against it is what proves the contract is real, and not the
+database implementation wearing a different name.
 
 ---
 
-## El rastro es de solo-inserción
+## The trail is append-only
 
-`ActivityLog` rechaza `save()` y `delete()` sobre una fila existente: una auditoría que se puede
-reescribir no prueba nada.
+`ActivityLog` rejects `save()` and `delete()` on an existing row: an audit trail you can rewrite
+proves nothing.
 
-Eso es **resistencia dentro de la aplicación, no una garantía**. El query builder no dispara hooks
-de modelo, así que `ActivityLog.query().delete()` sigue funcionando — a propósito, es como se purga
-y como limpian los tests. La garantía de verdad se pone en la base de datos:
+That is **resistance inside the application, not a guarantee**. The query builder doesn't fire model
+hooks, so `ActivityLog.query().delete()` still works — deliberately, since that's how you purge and
+how the tests clean up. The real guarantee is set in the database:
 
 ```sql
-REVOKE UPDATE, DELETE ON activity_logs FROM mi_rol_de_aplicacion;
+REVOKE UPDATE, DELETE ON activity_logs FROM my_application_role;
 ```
 
-Si necesitas anular un evento, registra uno nuevo que lo compense. Esa es la forma correcta en un
-libro de solo-inserción, y deja constancia de la anulación.
+If you need to void an event, record a new one that compensates for it. That is the correct move in an
+append-only ledger, and it leaves a record of the voiding too.
 
-## Compatibilidad
+## Compatibility
 
-Node ≥ 20.6 · AdonisJS ^7 · Lucid ^22 · PostgreSQL, MySQL y SQLite.
+Node ≥ 20.6 · AdonisJS ^7 · Lucid ^22 · PostgreSQL, MySQL and SQLite.
 
-Las columnas `current`/`previous` se serializan a mano porque los motores no coinciden: Postgres
-devuelve el `json` ya parseado, SQLite y MySQL devuelven la cadena. Sin eso el paquete "funcionaría"
-en Postgres y devolvería strings en los otros dos.
+The `current`/`previous` columns are serialized by hand because the engines disagree: Postgres returns
+`json` already parsed, SQLite and MySQL return the string. Without that the package would "work" on
+Postgres and hand you strings on the other two.
 
-## Licencia
+## License
 
-MIT © Jose Tenorio
+MIT

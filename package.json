@@ -4,7 +4,6 @@
   "description": "Audit trail engine for AdonisJS + Lucid: one transactional store plus fan-out sinks, a Lucid CRUD mixin, polymorphic actors and entities, and a safe-by-default snapshot where auditable \u2286 serializable \u2014 fields hidden from your API never reach the trail.",
   "type": "module",
   "license": "MIT",
-  "author": "Jose Tenorio",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jantstack/adonis-audit.git"
