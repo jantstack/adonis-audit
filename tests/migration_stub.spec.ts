@@ -12,6 +12,7 @@
 import { test } from '@japa/runner'
 import { readFile } from 'node:fs/promises'
 import db from '@adonisjs/lucid/services/db'
+import { testEngine } from './helpers/app.js'
 
 /** Columnas declaradas en el stub, leídas del texto de la migración. */
 async function parseStub(): Promise<{ table: string; columns: string[] }> {
@@ -32,6 +33,31 @@ async function parseStub(): Promise<{ table: string; columns: string[] }> {
   return { table: tableName, columns }
 }
 
+/**
+ * Nombres de columna de una tabla, leídos como los expone CADA motor. En SQLite
+ * sigue siendo `PRAGMA table_info`; en PG y MySQL no existe, y se va a
+ * `information_schema` de la base en uso.
+ */
+async function tableColumns(table: string): Promise<string[]> {
+  const engine = testEngine()
+  if (engine === 'sqlite' || engine === 'sqlite-file') {
+    const info = await db.rawQuery(`PRAGMA table_info('${table}')`)
+    return (info as any[]).map((row) => row.name)
+  }
+  if (engine === 'pg') {
+    const result = await db.rawQuery(
+      `select column_name from information_schema.columns where table_schema = current_schema() and table_name = ?`,
+      [table]
+    )
+    return (result.rows as any[]).map((row) => row.column_name)
+  }
+  const [rows] = await db.rawQuery(
+    `select column_name as column_name from information_schema.columns where table_schema = database() and table_name = ?`,
+    [table]
+  )
+  return (rows as any[]).map((row) => row.column_name)
+}
+
 test.group('la migración publicada y el esquema de la suite coinciden', () => {
   test('el stub declara la tabla del motor', async ({ assert }) => {
     const { table, columns } = await parseStub()
@@ -42,8 +68,7 @@ test.group('la migración publicada y el esquema de la suite coinciden', () => {
   test('cada columna del stub existe en el esquema con el que se prueba', async ({ assert }) => {
     const { table, columns } = await parseStub()
 
-    const info = await db.rawQuery(`PRAGMA table_info('${table}')`)
-    const actual = (info as any[]).map((row) => row.name)
+    const actual = await tableColumns(table)
 
     assert.isNotEmpty(actual, `la tabla ${table} no existe en el harness`)
     assert.deepEqual(
@@ -61,8 +86,7 @@ test.group('la migración publicada y el esquema de la suite coinciden', () => {
   test('cada columna del modelo existe en la tabla', async ({ assert }) => {
     const { default: ActivityLog } = await import('../src/models/activity_log.js')
 
-    const info = await db.rawQuery(`PRAGMA table_info('activity_logs')`)
-    const actual = (info as any[]).map((row) => row.name)
+    const actual = await tableColumns('activity_logs')
 
     for (const [, column] of (ActivityLog as any).$columnsDefinitions) {
       assert.include(

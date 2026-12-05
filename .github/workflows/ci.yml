@@ -24,8 +24,57 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       # La suite corre sobre SQLite en memoria: sin servicios, sin migraciones
-      # y sin depender del proyecto consumidor.
+      # y sin depender del proyecto consumidor. Los demás motores, en `engines`.
       - run: npm test
+
+  # ¿Vale lo mismo en los motores que el paquete promete? La MISMA suite contra
+  # SQLite en fichero (WAL, pool 2..5: concurrencia real de conexiones),
+  # PostgreSQL 18 y MySQL 8.4. Es donde se ve la semántica que importa para
+  # `ctx.read` de `resolveActorLabel`: en PG una consulta fallida aborta la
+  # transacción entera (25P02), y los savepoints se comportan distinto en cada
+  # motor. Cada ejecución crea su base con sufijo aleatorio y la borra al
+  # terminar.
+  engines:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      TEST_PG_URL: postgres://postgres:postgres@127.0.0.1:5432/audit_test
+      TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/audit_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: npm
+      - run: npm ci
+      - name: Suite · sqlite-file
+        run: npm run test:sqlite-file
+      - name: Suite · pg
+        run: npm run test:pg
+      - name: Suite · mysql
+        run: npm run test:mysql
 
   # ¿Es cargable lo que se publica en todo el rango que declara `engines`?
   # `tsc` compila en cualquier versión; `node --check` verifica que el

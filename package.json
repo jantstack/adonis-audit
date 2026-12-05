@@ -1,7 +1,7 @@
 {
   "name": "@jantstack/adonis-audit",
-  "version": "1.0.0",
-  "description": "Audit trail engine for AdonisJS + Lucid: one transactional store plus fan-out sinks, a Lucid CRUD mixin, polymorphic actors and entities, and a safe-by-default snapshot where auditable \u2286 serializable \u2014 fields hidden from your API never reach the trail.",
+  "version": "1.1.0",
+  "description": "Audit trail engine for AdonisJS + Lucid: one transactional store plus fan-out sinks, a Lucid CRUD mixin, polymorphic actors and entities, and a safe-by-default snapshot where auditable ⊆ serializable — fields hidden from your API never reach the trail.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -57,6 +57,9 @@
     "copy:stubs": "mkdir -p build/stubs/config && cp stubs/*.stub build/stubs/ && cp stubs/config/*.stub build/stubs/config/",
     "check:purity": "node scripts/check_purity.mjs",
     "test": "node --import @poppinss/ts-exec bin/test.ts",
+    "test:sqlite-file": "TEST_DB=sqlite-file npm test",
+    "test:pg": "TEST_DB=pg npm test",
+    "test:mysql": "TEST_DB=mysql npm test",
     "typecheck:build": "tsc --noEmit"
   },
   "peerDependencies": {
@@ -76,6 +79,8 @@
     "@types/node": "^22.19.1",
     "better-sqlite3": "^13.0.1",
     "luxon": "^3.7.2",
+    "mysql2": "3.24.2",
+    "pg": "8.23.0",
     "typescript": "~5.9.3"
   },
   "publishConfig": {
