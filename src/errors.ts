@@ -63,3 +63,28 @@ export class MissingMorphNameError extends Exception {
     )
   }
 }
+
+/**
+ * La etiqueta del actor falló dentro de `ctx.read` mientras el llamante tenía
+ * trabajo CONCURRENTE en la misma transacción, y volver al savepoint de la
+ * etiqueta lo ha deshecho también.
+ *
+ * `ROLLBACK TO` deshace todo lo que se ejecutó en la conexión después del
+ * savepoint, sea de quien sea. Lanza en vez de seguir con la etiqueta en
+ * `null` porque seguir sería dejar que la transacción confirme sin parte del
+ * trabajo del llamante y sin que nadie lo sepa. El error original de la
+ * lectura viaja en `cause`.
+ */
+export class InterleavedActorLabelError extends Exception {
+  static status = 500
+  static code = 'E_AUDIT_LABEL_INTERLEAVED'
+
+  constructor(event: string, cause: unknown) {
+    super(
+      `La etiqueta del actor del evento '${event}' falló dentro de ctx.read mientras la misma transacción ` +
+        `ejecutaba otras consultas, y volver a su savepoint las ha deshecho también. ` +
+        `No mezcles ctx.read con trabajo concurrente sobre la misma transacción; revierte esta transacción.`,
+      { cause }
+    )
+  }
+}

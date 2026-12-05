@@ -148,8 +148,40 @@ export interface AuditConfig {
    *
    * Es un snapshot deliberado: el historial conserva cómo se llamaba quien
    * actuó, aunque después se renombre o se borre la cuenta.
+   *
+   * El segundo argumento (1.1.0) permite leer por la transacción del evento
+   * con `ctx.read(fn)`; un resolutor de un solo argumento sigue valiendo.
    */
-  resolveActorLabel?: (actor: AuditActorRef | AuditableModel) => string | null | Promise<string | null>
+  resolveActorLabel?: (
+    actor: AuditActorRef | AuditableModel,
+    ctx: AuditActorLabelContext
+  ) => string | null | Promise<string | null>
+}
+
+/**
+ * Segundo argumento de `resolveActorLabel` (1.1.0).
+ *
+ * Existe para que el nombre de quien actúa pueda leerse por la transacción del
+ * evento en vez de pedir OTRA conexión al pool: con tantas operaciones
+ * simultáneas como conexiones, esa segunda petición se espera a sí misma hasta
+ * agotar el plazo.
+ */
+export interface AuditActorLabelContext {
+  /**
+   * Ejecuta `fn` con el cliente de la transacción del evento, o con
+   * `undefined` si el evento no va en una transacción (entonces no se ejecuta
+   * ningún SQL extra).
+   *
+   * Con transacción, `fn` corre dentro de un savepoint propio: si una de sus
+   * consultas falla, se vuelve al savepoint, la etiqueta queda en `null` y la
+   * transacción del llamante sigue sana (también en PostgreSQL). Quien no llame
+   * a `read` no paga nada.
+   *
+   * No lo mezcles con trabajo concurrente del llamante sobre la misma
+   * transacción: si la lectura falla mientras ese trabajo corre, volver al
+   * savepoint lo deshace, y `log` lanza `InterleavedActorLabelError`.
+   */
+  read<T>(fn: (client: TransactionClientContract | undefined) => T | Promise<T>): Promise<T>
 }
 
 /** Opciones de la API de alto nivel `manager.log()`. */

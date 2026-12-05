@@ -21,6 +21,7 @@ export {
 
 export {
   AuditStoreNotReadableError,
+  InterleavedActorLabelError,
   MissingMorphNameError,
   NonTransactionalStoreError,
 } from './src/errors.js'
@@ -34,6 +35,7 @@ export type {
 } from './src/auditable.js'
 export type { AuditContextStore } from './src/audit_context.js'
 export type {
+  AuditActorLabelContext,
   AuditActorRef,
   AuditActorResolver,
   AuditConfig,
