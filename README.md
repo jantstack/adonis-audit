@@ -71,7 +71,11 @@ Blurring the two levels is how trails get lost without anyone noticing.
 **Transactionality.** `AuditStore.supportsTransactions` is part of the contract. Handing a `trx` to a
 store that doesn't support it **throws** instead of silently discarding it — returning an "ok" without
 delivering the atomicity that was asked for is the most damaging way to fail at auditing, because the
-trail *appears* to exist.
+trail *appears* to exist. `audit.log()` checks this **before** resolving the actor's label, so nothing
+is queried for an event that cannot be written.
+
+The transaction reaches the store and, if your `resolveActorLabel` asks for it, the actor-label lookup
+(`ctx.read`, see [below](#reading-the-actors-name-inside-the-events-transaction)). Sinks never see it.
 
 **Reading.** Every store can *append*; not every store can *query*. That's why `AuditReader` is a
 separate, optional capability, and the provider warns **at boot** if your store cannot read — not on
@@ -96,7 +100,8 @@ export default class Invoice extends compose(BaseModel, auditable({ eventPrefix:
 ```
 
 Emits `invoice.created`, `invoice.updated` (only the fields that changed) and `invoice.deleted`. If
-the model is inside a transaction, the trail takes part in it.
+the model is inside a transaction, the trail takes part in it — and so does the actor-label lookup, if
+your `resolveActorLabel` reads through `ctx.read`.
 
 **Transitions**, so you don't end up with anonymous diffs:
 
@@ -117,7 +122,7 @@ import audit from '@jantstack/adonis-audit/services/main'
 
 await audit.log('org.archived', organization, {
   previous: { archived: false },
-  trx,                       // takes part in your transaction
+  trx,                       // takes part in your transaction (and `ctx.read` reads through it)
 })
 
 // An explicit `actor: null` ≠ omitting it. A failed login has no actor, and that IS the data.
@@ -142,6 +147,12 @@ export default defineAuditConfig({
     const guard = ctx.auth?.authenticatedViaGuard
     return { type: guard === 'admins' ? 'admins' : 'users', uuid: user.uuid }
   },
+
+  // The actor's readable name, FROZEN in the `name` column at the time of the event.
+  resolveActorLabel: (actor, ctx) =>
+    ctx
+      .read((client) => User.find('uuid' in actor ? actor.uuid : actor.getModelId(), client ? { client } : undefined))
+      .then((user) => user?.fullName ?? null),
 })
 ```
 
@@ -152,6 +163,48 @@ Use `AuditContext.current()` and **not** AdonisJS's `HttpContext.get()`. The lat
 `useAsyncLocalStorage`, which ships disabled — and without it, it returns `null` with no warning, so
 every event would end up with no actor and nothing would tell you. The package's own context is
 populated by `AuditContextMiddleware`, which `configure` registers in the router stack for you.
+
+`resolveActorLabel` receives the actor (the light `{ type, uuid }` ref or the full model) and, since
+1.1.0, a second argument `ctx`. A resolver written for 1.0.0, with a single argument, keeps working
+unchanged. If it throws, the label is `null`: a nice name is not worth losing the event.
+
+### Reading the actor's name inside the event's transaction
+
+When an event is logged inside a transaction, a resolver that reads through the **pool** holds one
+connection (the transaction's) and asks for another. With as many concurrent operations as pool
+connections, they wait on each other until the acquire timeout — and since label errors are swallowed,
+all you see is slow requests and `null` names.
+
+`ctx.read(fn)` runs `fn` with the event's transaction client, or with `undefined` when the event has no
+transaction (then no extra SQL runs at all). Pass it on as `{ client }`, as in the example above. With a
+transaction:
+
+- `fn` runs inside a savepoint of its own (a raw `SAVEPOINT audit_lbl_<n>_<random>`; not a Lucid nested
+  transaction, which would wait for any nested transaction of yours that is still open).
+- If a query inside `fn` fails — even one your resolver catches — the package goes back to that
+  savepoint, the label is `null`, and **your transaction stays healthy**. This matters on PostgreSQL,
+  where one failed query otherwise aborts the whole transaction (`25P02`), audit row and later writes
+  included.
+- Reads on the same connection are queued, so two events in a `Promise.all` don't cross their
+  savepoints; a `read` inside a `read`, or an `audit.log()` on the same transaction from inside the resolver or `fn`, does not deadlock.
+- `audit.log()` waits for every `read` the resolver started before writing the row, even one it didn't
+  `await`. A `read` started after that is rejected without running any SQL.
+- If the savepoint cannot be opened, or cannot be rolled back to, the transaction is no longer
+  trustworthy: `audit.log()` **throws** that error, even if your resolver swallowed it.
+
+A resolver that never calls `ctx.read` pays nothing: no savepoint, no extra round trip.
+
+**Don't mix `ctx.read` with concurrent work of your own on the same transaction.** `RELEASE` and
+`ROLLBACK TO` act on everything run on the connection after the savepoint, whoever ran it. The package
+watches the connection while the savepoint is open and, if it sees SQL that didn't come from the read:
+
+- **when the read succeeds**, it does **not** release the savepoint (it dies at `COMMIT`), so a sibling
+  nested transaction of yours keeps its own savepoint and its data. It first probes the savepoint with a
+  `SELECT 1`: on PostgreSQL a failure your resolver swallowed inside `fn` leaves it aborted, and the
+  probe turns that into the case below instead of a `COMMIT` that silently rolls back;
+- **when the read fails**, going back to the savepoint also undoes what you ran in between, so
+  `audit.log()` **throws** `InterleavedActorLabelError` (`E_AUDIT_LABEL_INTERLEAVED`, the read's error in
+  `cause`). Roll the transaction back; never carry on as if nothing happened.
 
 ---
 
