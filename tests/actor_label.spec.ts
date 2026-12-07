@@ -1198,6 +1198,61 @@ test.group('resolveActorLabel · corrección M-A', () => {
 })
 
 /**
+ * Corrección M-B (tercer reataque de E1): un store propio transaccional con
+ * una trx que no es de Lucid/knex (sin `knexClient`) recibe la fila como en
+ * 1.0.0; no hay turno que tomar. Un `ctx.read` sobre ella falla como
+ * cualquier `read`: etiqueta `null` y el `log` sigue.
+ */
+test.group('resolveActorLabel · corrección M-B', () => {
+  const opaqueTrx = () => ({}) as unknown as TransactionClientContract
+
+  test('M-B: store propio transaccional + trx sin `knexClient` ⇒ `write()` y `log()` (sin resolutor y con resolutor de un argumento) entregan la fila al store', async ({
+    assert,
+  }) => {
+    const store = new MemoryTxStore()
+    const [viaWrite, bare, oneArg] = [uniqueEvent('mb-write'), uniqueEvent('mb-sin'), uniqueEvent('mb-uno')]
+    await manager({ store }).write(entryFixture({ event: viaWrite }), { trx: opaqueTrx() })
+    await manager({ store }).log(bare, null, { trx: opaqueTrx(), actor: actorRef('mb') })
+    await manager({ store, resolveActorLabel: () => 'un argumento' }).log(oneArg, null, {
+      trx: opaqueTrx(),
+      actor: actorRef('mb'),
+    })
+    const byEvent = new Map(store.entries.map((entry) => [entry.event, entry]))
+    assert.isTrue(byEvent.has(viaWrite))
+    assert.isTrue(byEvent.has(bare))
+    assert.equal(byEvent.get(oneArg)?.name, 'un argumento')
+  })
+
+  test('M-B: `ctx.read` sobre una trx sin `knexClient` falla como cualquier `read` (sin correr `fn`): etiqueta null y el `log` sigue, aunque el resolutor se trague el error', async ({
+    assert,
+  }) => {
+    const store = new MemoryTxStore()
+    const event = uniqueEvent('mb-read')
+    let fnRan = false
+    let readError: unknown
+    await manager({
+      store,
+      resolveActorLabel: (_a, ctx) =>
+        ctx
+          .read(() => {
+            fnRan = true
+            return 'nunca'
+          })
+          .catch((error) => {
+            readError = error
+            return 'tragado'
+          }),
+    }).log(event, null, { trx: opaqueTrx(), actor: actorRef('mb') })
+    assert.isFalse(fnRan)
+    assert.instanceOf(readError, Error)
+    assert.notInstanceOf(readError, TypeError, 'un error claro, no un TypeError opaco')
+    const entry = store.entries.find((e) => e.event === event)
+    assert.isDefined(entry, 'el log siguió')
+    assert.isNull(entry!.name)
+  })
+})
+
+/**
  * La ráfaga: tantas operaciones simultáneas como conexiones, cada una con su
  * trx abierta y registrando un evento cuyo resolutor lee por `ctx.read`. Si la
  * lectura fuera por el pool, se esperarían entre ellas hasta agotar el plazo

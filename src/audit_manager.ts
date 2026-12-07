@@ -157,7 +157,9 @@ function openWindow(state: TransactionState, frame: LabelFrame, root: any): void
  * soltarlo.
  */
 async function takeWriteTurn(trx: TransactionClientContract | undefined): Promise<() => void> {
-  if (!trx) return () => {}
+  // Una trx que no es de Lucid/knex (la de un store propio) no tiene `read`
+  // posibles ni turno que tomar: la fila va al store como en 1.0.0.
+  if (!trx || !(trx as any).knexClient) return () => {}
   const root = rootTransactionClient(trx)
   const state = transactions.get(root)
   if (!state || state.reads === 0 || enclosingFrameOn(activeFrame.getStore(), root)) return () => {}
@@ -239,6 +241,14 @@ class ActorLabelContext {
   }
 
   async #readInSavepoint<T>(trx: TransactionClientContract, fn: ReadFn<T>): Promise<T> {
+    if (!(trx as any).knexClient) {
+      // Sin cliente knex no hay savepoint que abrir: falla como cualquier
+      // `read` (etiqueta en null, el `log` sigue), sin correr `fn`.
+      this.rolledBack = true
+      throw new Error(
+        '[audit] ctx.read necesita una transacción de Lucid (con `knexClient`) para abrir su savepoint: no se ejecuta.'
+      )
+    }
     const txClient: any = (trx.knexClient as any).client
     // En una trx, `acquireConnection` devuelve SU conexión: por ella van los
     // savepoints. La clave de la cola es la transacción raíz: una anidada de
