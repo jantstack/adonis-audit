@@ -138,3 +138,100 @@ Guion y salidas: `/tmp/claude-0/s/830939000156/scratchpad/impl-e1/` (`mutate.py`
 
 No hay ninguna trx del llamante que se rompa en silencio en los casos probados. El residuo declarado (concurrencia
 sobre la misma trx) queda en el README y el CHANGELOG, y en cada cara el paquete o confirma lo del llamante o lanza.
+
+---
+
+## Ronda C1 (correcciones tras la auditoría `04-auditoria.md`)
+
+- **Papel:** implementador, ronda de correcciones. **Modelo:** opus. Base: `fc4c632` (código en `ceb1011`). Árbol SIN
+  commitear. Tras el reinicio: inventario hecho (`git status` limpio, `git log` en `fc4c632`, relectura del manager y del spec).
+- Decisión de José aplicada: **opción (a)**.
+
+### Por hallazgo
+| Hallazgo | Estado | Comprobación previa |
+|---|---|---|
+| C1 | **Hecho** | Reproducido en rojo en sqlite-file, PG y MySQL (`log` exterior terminaba bien; fila interior perdida). El auditor tenía razón. |
+| M2 | **Hecho** | Reproducido en rojo en sqlite-file, PG y MySQL (lanzaba `E_AUDIT_LABEL_INTERLEAVED`). El auditor tenía razón. |
+| A1 | **Hecho** | Reproducido: cuelgue (5 s) en sqlite y sqlite-file. En PG/MySQL el cuelgue deja el proceso vivo por los sockets: lo corté por PID y borré sus bases (ver limpieza). El auditor tenía razón. |
+| M1, B1, B2, B3 | **Hecho** (README y CHANGELOG) | B1 confirmado por el criterio 4 (en SQLite/MySQL se queda `'tragado'`); B2 confirmado leyendo `log()` (el chequeo va antes de `resolveActor()` y `builder.by()`); B3 confirmado (sentencias por `trxClient.query`). |
+| B4 | **Hecho en parte** | `bootApp` borra la base/fichero si `app.boot()` (o el `PRAGMA`) falla tras crearla (deducido, sin test: no hay forma limpia de forzar el fallo); la red de salida de `bin/test.ts` borra el directorio de sqlite-file en un cuelgue (ejecutado con un mutante colgante: 0 directorios restantes) y avisa del nombre de la base PG/MySQL que queda. Un cuelgue en PG/MySQL sigue dejando la base. |
+| B5 | Anotado | Ya declarado en el CHANGELOG. |
+
+### Diseño tal como queda
+1. **Dueño del SQL:** cada `log()` corre bajo una marca propia en un `AsyncLocalStorage` (`activeOwner`): su
+   `ActorLabelContext`, o un objeto vacío si no resuelve etiqueta. El resolutor, `fn` y las sentencias del savepoint
+   corren bajo la marca de su resolución. El listener marca un savepoint como «con SQL ajeno» cuando la consulta viene
+   de una marca distinta de la de la resolución que lo abrió. Así:
+   - C1: el `log` lanzado dentro de `fn` lleva su propia marca ⇒ su INSERT es ajeno ⇒ si `fn` falla, `ROLLBACK TO` y el
+     `log` exterior lanza `E_AUDIT_LABEL_INTERLEAVED`; si `fn` va bien, no hay `RELEASE` (sondeo `SELECT 1`) y se
+     confirman las dos filas (6b sigue verde).
+   - M2: dos `read` del mismo resolutor comparten marca ⇒ no hay SQL ajeno ⇒ etiqueta `null` y la fila se escribe.
+   - Sustituye al criterio anterior («desciende del frame»), que era justo el que fallaba en C1 y en M2.
+2. **Turno de la conexión:** cada `read` (no reentrante) lo toma al abrir y lo suelta al cerrar su savepoint. Cada
+   evento con etiqueta y trx lo vuelve a tomar en la fase de escritura (`enterWritePhase()`, entre `settle()` y
+   `finish()`), salvo que esté dentro del `fn` de un `read` sobre esa conexión (sería esperarse a sí mismo; ese INSERT
+   ya cuenta como ajeno). Nunca durante el resolutor. Se quitaron `#turns`, `#turnHolder` y el ALS de resolución
+   anterior.
+   - **Criterio 5 sin retener el turno durante el resolutor:** el INSERT de un evento ya no cae en la ventana del otro
+     porque la escritura también espera el turno; ese turno solo espera `read` ya abiertos de otros eventos (código del
+     usuario dentro de `fn`), nunca al resolutor. Con el mutante «sin turno de escritura» el criterio 5 vuelve a rojo
+     (1 `RELEASE` de 2).
+   - Riesgo restante (PROVISIONAL, deducido): la fase de escritura incluye los sinks; un sink que hiciera `audit.log`
+     con `read` sobre la misma trx y lo esperara se colgaría. Los sinks no reciben trx; no lo probé.
+
+### Test → rojo visto → modos
+| Test (`tests/actor_label.spec.ts`, grupo «ronda C1») | Rojo antes del arreglo | Verde después |
+|---|---|---|
+| C1 (el llamante revierte): lanza `E_AUDIT_LABEL_INTERLEAVED`, sin filas de ninguno de los dos eventos | sqlite, sqlite-file, pg, mysql | 4 modos |
+| C1 (el llamante confirma igualmente): ni fila exterior ni interior, trx sana, error recibido | sqlite, sqlite-file, pg, mysql | 4 modos |
+| M2: no lanza, etiqueta `null`, fila escrita | sqlite, sqlite-file, pg, mysql | 4 modos |
+| A1: caché compartida en `Promise.all`, plazo de 5 s en el propio test | sqlite, sqlite-file (cuelgue); en pg/mysql también colgó (proceso cortado) | 4 modos |
+
+### Mutantes (a mano, uno a uno, restaurados con `cmp` OK)
+| Mutante | Test que cae | Modo | Error visto |
+|---|---|---|---|
+| nuevo: sin marca propia por `log` | C1 | sqlite-file, pg, mysql | `el ROLLBACK TO se llevó la fila del log interior…: expected true to be false` |
+| nuevo: lo ajeno por descendencia de frame (regla vieja) | M2 | sqlite-file, pg | `todo el SQL era del propio resolutor: expected false to be true` |
+| nuevo: turno retenido desde el primer `read` hasta escribir | A1 | sqlite (y sqlite-file) | cuelgue 5 s (la red de `bin/test.ts` lo pone rojo) |
+| nuevo: sin turno de escritura | criterio 5 | sqlite | `tantos RELEASE como SAVEPOINT: expected [ Array(1) ] … 2 but got 1` |
+| sin cola | criterio 5 | sqlite | `expected [] … 2 but got +0` |
+| sin cola hija | 6b | sqlite | cuelgue 5 s |
+| con ajenas y fallo no lanza | cara 2 | sqlite | `expected true to be false` |
+| con ajenas hace RELEASE | cara 1 | pg / sqlite | `la escritura de la hermana se confirma: expected false…` / `no se libera…: … +0 but got 1` |
+| el manager no espera los `read` | «el manager espera…» | sqlite | **razón distinta:** `expected 'apresurado' to equal null`. Ahora el turno de escritura también impide que la fila caiga dentro del savepoint, así que la fila sobrevive y cae la afirmación de la etiqueta. Sigue rojo; la fila queda doblemente protegida. |
+| sin sondeo | «fallo tragado…» | pg | `en PG la subtransacción quedó abortada…: expected true to be false` |
+
+«Sin ALS de resolución» ya no existe como tal: ese ALS se sustituyó por la marca de dueño, y su mutante equivalente es
+«sin marca propia». El test «reentrada desde el resolutor» sigue verde en los 4 modos.
+
+### Cifras (en serie)
+| Puerta | Resultado |
+|---|---|
+| `npm run typecheck` | limpio |
+| `npm test` | 93 passed + 1 skipped (94) |
+| `npm run test:sqlite-file` | 94/94 |
+| `npm run test:pg` | 94/94 |
+| `npm run test:mysql` | 94/94 |
+| `npm run build` | exit 0 (`build/` ignorado; lo borré después) |
+| `npm run check:purity` | ✔ |
+Tras el último cambio (`bin/test.ts`) repetí typecheck, los cuatro modos y build: mismas cifras.
+
+### Asserts propios cambiados
+Ninguno. Solo se añadieron 4 tests; ninguna línea de los tests de la pasada anterior se borró ni se cambió
+(`git diff tests/actor_label.spec.ts` sin líneas `-`). Ningún assert de la 1.0.0 cambia.
+
+### PROVISIONAL
+- La marca de dueño por `log()` (punto 1) y el turno de escritura (punto 2), con el riesgo de los sinks.
+- Un `log` sin resolutor lanzado dentro de `fn` también cuenta como ajeno (mismo razonamiento que C1).
+- Limitación heredada: el ALS se pierde si el trabajo sale por otro contexto asíncrono (p. ej. un callback de un
+  emisor externo); entonces el SQL sin marca cuenta como ajeno, que es el lado conservador.
+
+### Ejecutado frente a deducido
+- Ejecutado: todo lo de las tablas, en los modos indicados; los rojos previos de C1, M2 y A1 en los motores indicados.
+- Deducido: la rama de B4 que borra la base si falla `app.boot()`; el riesgo de los sinks; el job de CI (no se tocó).
+
+### Limpieza
+- Los rojos de A1 en PG y MySQL (con el código viejo) dejaron un proceso colgado. Lo paré por PID (1193 y 1197) y
+  borré sus bases `audit_test_6781666d` (PG) y `audit_test_3150213a` (MySQL). Dos directorios `/tmp/audit-sqlite-*`
+  de los rojos colgados en sqlite-file eran míos y los borré.
+- Final: cero bases `audit_test_%` en PG y MySQL, cero `/tmp/audit-*`, ningún proceso `bin/test.ts` vivo.
