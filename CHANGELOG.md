@@ -52,8 +52,11 @@ are swallowed, the symptom was slow requests and `null` names in the trail, with
   cross their savepoints; a `read` inside a `read`, an `audit.log()` from inside the resolver, and a
   label cache shared between events (memoized `ctx.read` promises awaited from the resolver) don't
   deadlock. Still blocking: awaiting, **inside `fn`**, something that depends on another event (such as
-  a shared cache entry whose `read` another event started) deadlocks; a `fn` that never finishes blocks
-  every other `read` and every audit row written with that transaction.
+  a shared cache entry whose `read` another event started) deadlocks; a `fn` that never finishes keeps
+  its own `audit.log()` pending and blocks every other `read` and every audit row written on that
+  transaction (and its nested ones) while it lives. Turns belong to the root transaction, not to the
+  pooled connection: after a commit or rollback, a transaction that reuses the connection is not
+  affected.
 - **`AuditActorLabelContext`** type, exported from the package root and from
   `@jantstack/adonis-audit/types`.
 - **`InterleavedActorLabelError`** (`E_AUDIT_LABEL_INTERLEAVED`, status 500), exported from the package

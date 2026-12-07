@@ -1073,6 +1073,131 @@ test.group('resolveActorLabel · ronda C1-2', () => {
 })
 
 /**
+ * Corrección M-A y B-A (segundo reataque de E1).
+ *  - M-A: un `fn` que no termina en una trx ya revertida no puede envenenar la
+ *    conexión física para la siguiente trx que caiga en ella.
+ *  - B-A: la marca propia de `log()` no es redundante con la de `write()`.
+ */
+test.group('resolveActorLabel · corrección M-A', () => {
+  /** Abre transacciones hasta que una cae en la conexión física `conn`; revierte las demás. */
+  async function transactionOn(conn: object): Promise<TransactionClientContract> {
+    const others: TransactionClientContract[] = []
+    try {
+      for (let i = 0; i < 10; i++) {
+        const candidate = await db.transaction()
+        if ((await (candidate.knexClient as any).client.acquireConnection()) === conn) return candidate
+        others.push(candidate)
+      }
+      throw new Error('ninguna transacción cayó en la conexión física pedida')
+    } finally {
+      for (const other of others) await other.rollback()
+    }
+  }
+
+  test('M-A: un `fn` que no termina en una trx ya revertida no cuelga los `log` ni los `read` de otra trx sobre la MISMA conexión física', async ({
+    assert,
+  }) => {
+    const [hung, bare, oneArg, withRead] = [
+      uniqueEvent('ma-colgado'),
+      uniqueEvent('ma-sin-resolutor'),
+      uniqueEvent('ma-un-argumento'),
+      uniqueEvent('ma-con-read'),
+    ]
+    const fnOpen = deferred()
+    const fnMayEnd = deferred()
+    const hanging = manager({
+      resolveActorLabel: (_a, ctx) =>
+        ctx.read(async () => {
+          fnOpen.resolve()
+          await fnMayEnd.promise
+          return 'tarde'
+        }),
+    })
+    const trx1 = await db.transaction()
+    const conn: object = await (trx1.knexClient as any).client.acquireConnection()
+    const hungLog = hanging.log(hung, null, { trx: trx1, actor: actorRef('colgado') }).catch(() => {})
+    let trx2: TransactionClientContract | undefined
+    try {
+      await fnOpen.promise
+      await trx1.rollback()
+      trx2 = await transactionOn(conn)
+      const uuid = await insertAccount(trx2, 'Segunda Trx')
+      const client2 = trx2
+      await withinMs(
+        (async () => {
+          await manager({}).log(bare, null, { trx: client2, actor: actorRef(uuid) })
+          await manager({ resolveActorLabel: () => 'un argumento' }).log(oneArg, null, {
+            trx: client2,
+            actor: actorRef(uuid),
+          })
+          await manager({ resolveActorLabel: (_a, ctx) => readDisplayName(ctx, uuid) }).log(withRead, null, {
+            trx: client2,
+            actor: actorRef(uuid),
+          })
+        })(),
+        5000,
+        'M-A segunda trx'
+      )
+      await trx2.commit()
+    } finally {
+      fnMayEnd.resolve()
+      await hungLog
+      if (trx2 && !trx2.isCompleted) await trx2.rollback()
+      if (!trx1.isCompleted) await trx1.rollback()
+    }
+    assert.isNotNull(await auditRow(bare))
+    assert.equal((await auditRow(oneArg))?.name, 'un argumento')
+    assert.equal((await auditRow(withRead))?.name, 'Segunda Trx')
+    assert.isNull(await auditRow(hung), 'la trx del `fn` colgado se revirtió')
+  }).timeout(20_000)
+
+  test('B-A: un `log` interior cuyo resolutor de un argumento escribe con la trx y cuyo store lanza sin SQL; `fn` lo atrapa y falla ⇒ el exterior LANZA E_AUDIT_LABEL_INTERLEAVED', async ({
+    assert,
+  }) => {
+    const [outer, inner] = [uniqueEvent('ba-exterior'), uniqueEvent('ba-interior')]
+    class ThrowingStore extends DatabaseAuditStore {
+      async write(): Promise<void> {
+        throw new Error('store interior caído (sin SQL)')
+      }
+    }
+    const trx = await db.transaction()
+    let outcome!: { ok: boolean; error?: unknown }
+    let innerWrote = false
+    try {
+      const innerAudit = manager({
+        store: new ThrowingStore(),
+        resolveActorLabel: async () => {
+          await insertAccount(trx, 'Escrita Por El Interior')
+          innerWrote = true
+          return 'interior'
+        },
+      })
+      const audit = manager({
+        resolveActorLabel: (_a, ctx) =>
+          ctx.read(async (client) => {
+            await innerAudit.log(inner, null, { trx: client, actor: actorRef('dentro') }).catch(() => {})
+            await failingQuery(client!)
+            return 'nunca'
+          }),
+      })
+      outcome = await withinMs(
+        audit.log(outer, null, { trx, actor: actorRef('fuera') }).then(
+          () => ({ ok: true }),
+          (error: unknown) => ({ ok: false, error })
+        ),
+        5000,
+        'B-A'
+      )
+    } finally {
+      if (!trx.isCompleted) await trx.rollback()
+    }
+    assert.isTrue(innerWrote, 'el resolutor interior escribió con la trx')
+    assert.isFalse(outcome.ok, 'el ROLLBACK TO se llevó la escritura del resolutor interior: no puede callarse')
+    assert.instanceOf(outcome.error, InterleavedActorLabelError)
+  }).timeout(15_000)
+})
+
+/**
  * La ráfaga: tantas operaciones simultáneas como conexiones, cada una con su
  * trx abierta y registrando un evento cuyo resolutor lee por `ctx.read`. Si la
  * lectura fuera por el pool, se esperarían entre ellas hasta agotar el plazo

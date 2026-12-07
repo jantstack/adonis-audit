@@ -32,12 +32,14 @@ function isFullModel(value: AuditTarget): value is AuditableModel {
 // DESPUÉS de `x` en la misma conexión, y `ROLLBACK TO x` deshace además lo que
 // se ejecutó desde `x`, sea de quien sea. Por eso:
 //
-//  - la conexión tiene un TURNO: lo toma cada `read` (lo suelta al cerrar su
-//    savepoint) y la escritura de la fila de cada evento que resolvió etiqueta
-//    con trx (de `settle()` a `finish()`). Nunca el resolutor entero: mientras
-//    corre código del usuario fuera de un `read`, el turno está libre;
+//  - cada transacción RAÍZ tiene un TURNO: lo toma cada `read` (lo suelta al
+//    cerrar su savepoint) y, solo mientras haya un `read` pendiente, la
+//    escritura en el store de una fila con esa trx (la suelta antes de los
+//    sinks). Nunca el resolutor entero: mientras corre código del usuario
+//    fuera de un `read`, el turno está libre. Va por transacción y no por
+//    conexión física: la conexión sobrevive a la trx y la hereda otra;
 //  - un `read` dentro de otro (o un `log` dentro de `fn`) va a una cola hija:
-//    esperar a la cola de la conexión sería esperarse a sí mismo;
+//    esperar a la cola de la transacción sería esperarse a sí mismo;
 //  - mientras el savepoint está abierto se escucha el SQL de la conexión, y lo
 //    que no salga de la MISMA resolución (el mismo resolutor, en cualquiera de
 //    sus `read`) es trabajo AJENO: el del llamante, el de otro evento y el de
@@ -50,9 +52,9 @@ function isFullModel(value: AuditTarget): value is AuditableModel {
 // la etiqueta se colgaría sin plazo.
 // ---------------------------------------------------------------------------
 
-/** Un `read` abierto: su conexión, el `read` desde el que se lanzó y su cola hija. */
+/** Un `read` abierto: su transacción raíz, el `read` desde el que se lanzó y su cola hija. */
 interface LabelFrame {
-  readonly conn: object
+  readonly root: object
   readonly parent: LabelFrame | undefined
   childTail: Promise<void>
   /** La resolución que abrió el savepoint: su SQL es el único que no es ajeno. */
@@ -63,11 +65,17 @@ interface LabelFrame {
   closed: boolean
 }
 
-/** Estado por conexión física: la cola, los `read` con savepoint abierto y los pendientes. */
-interface ConnectionState {
+/**
+ * Estado por transacción RAÍZ (su cliente knex, ver `rootTransactionClient`):
+ * la cola, los `read` con savepoint abierto y los pendientes. Las anidadas y
+ * los savepoints de knex sobre la misma raíz lo comparten. No va por conexión
+ * física: la conexión vuelve al pool al terminar la trx y otra trx la hereda;
+ * un `fn` que no termina en la primera no puede dejarle la cola tomada.
+ */
+interface TransactionState {
   tail: Promise<void>
   readonly open: Set<LabelFrame>
-  /** `read` lanzados sobre esta conexión que aún no soltaron su turno. */
+  /** `read` lanzados sobre esta transacción que aún no soltaron su turno. */
   reads: number
   client: any
   listener: ((query: unknown) => void) | undefined
@@ -81,9 +89,7 @@ const activeFrame = new AsyncLocalStorage<LabelFrame>()
  * para el `read` que lo contiene.
  */
 const activeOwner = new AsyncLocalStorage<object>()
-const connections = new WeakMap<object, ConnectionState>()
-/** `read` pendientes en todo el proceso: si es 0, una escritura no mira la conexión. */
-let pendingReads = 0
+const transactions = new WeakMap<object, TransactionState>()
 let savepointCounter = 0
 
 /** `audit_lbl_<n>_<8 hex>`: casa con `^[a-z][a-z0-9_]*$` y no pisa un savepoint homónimo del llamante. */
@@ -92,19 +98,19 @@ function savepointName(): string {
   return `audit_lbl_${savepointCounter}_${randomBytes(4).toString('hex')}`
 }
 
-function connectionState(conn: object): ConnectionState {
-  let state = connections.get(conn)
+function transactionState(root: object): TransactionState {
+  let state = transactions.get(root)
   if (!state) {
     state = { tail: Promise.resolve(), open: new Set(), reads: 0, client: undefined, listener: undefined }
-    connections.set(conn, state)
+    transactions.set(root, state)
   }
   return state
 }
 
-/** El `read` abierto más cercano, en la cadena de `frame`, que va sobre `conn`. */
-function enclosingFrameOn(frame: LabelFrame | undefined, conn: object): LabelFrame | undefined {
+/** El `read` abierto más cercano, en la cadena de `frame`, que va sobre la transacción raíz `root`. */
+function enclosingFrameOn(frame: LabelFrame | undefined, root: object): LabelFrame | undefined {
   for (let current = frame; current; current = current.parent) {
-    if (current.conn === conn && !current.closed) return current
+    if (current.root === root && !current.closed) return current
   }
   return undefined
 }
@@ -127,7 +133,7 @@ function rootTransactionClient(trx: TransactionClientContract): any {
  * de entregar la consulta al driver, así que el orden de los eventos es el
  * orden en el cable.
  */
-function openWindow(state: ConnectionState, frame: LabelFrame, root: any): void {
+function openWindow(state: TransactionState, frame: LabelFrame, root: any): void {
   if (!state.listener) {
     state.client = root
     state.listener = () => {
@@ -143,17 +149,18 @@ function openWindow(state: ConnectionState, frame: LabelFrame, root: any): void 
 
 /**
  * El turno de escritura de una fila de auditoría con trx. Solo se toma si hay
- * un `read` pendiente en esa conexión: entonces la fila espera a que cierre,
- * para no caer en la ventana de su savepoint (sería SQL ajeno para él). Sin
- * `read` pendiente no se espera a nadie, como en 1.0.0. Dentro de `fn` de un
- * `read` sobre esta conexión no se toma: sería esperarse a sí mismo, y la fila
- * ya cuenta como ajena para ese `read`. Devuelve con qué soltarlo.
+ * un `read` pendiente en esa transacción: entonces la fila espera a que
+ * cierre, para no caer en la ventana de su savepoint (sería SQL ajeno para
+ * él). Sin `read` pendiente no se espera a nadie, como en 1.0.0. Dentro de
+ * `fn` de un `read` sobre esta transacción no se toma: sería esperarse a sí
+ * mismo, y la fila ya cuenta como ajena para ese `read`. Devuelve con qué
+ * soltarlo.
  */
 async function takeWriteTurn(trx: TransactionClientContract | undefined): Promise<() => void> {
-  if (!trx || pendingReads === 0) return () => {}
-  const conn: object = await (trx.knexClient as any).client.acquireConnection()
-  const state = connections.get(conn)
-  if (!state || state.reads === 0 || enclosingFrameOn(activeFrame.getStore(), conn)) return () => {}
+  if (!trx) return () => {}
+  const root = rootTransactionClient(trx)
+  const state = transactions.get(root)
+  if (!state || state.reads === 0 || enclosingFrameOn(activeFrame.getStore(), root)) return () => {}
   let release!: () => void
   const mine = new Promise<void>((resolve) => (release = resolve))
   const previous = state.tail
@@ -162,7 +169,7 @@ async function takeWriteTurn(trx: TransactionClientContract | undefined): Promis
   return release
 }
 
-function closeWindow(state: ConnectionState, frame: LabelFrame): void {
+function closeWindow(state: TransactionState, frame: LabelFrame): void {
   state.open.delete(frame)
   if (state.open.size === 0 && state.listener) {
     state.client.removeListener('query', state.listener)
@@ -233,38 +240,38 @@ class ActorLabelContext {
 
   async #readInSavepoint<T>(trx: TransactionClientContract, fn: ReadFn<T>): Promise<T> {
     const txClient: any = (trx.knexClient as any).client
-    // En una trx, `acquireConnection` devuelve SU conexión: la clave de la
-    // cola es la conexión física, no el objeto trx (una anidada de Lucid es
-    // otro objeto sobre la misma conexión).
+    // En una trx, `acquireConnection` devuelve SU conexión: por ella van los
+    // savepoints. La clave de la cola es la transacción raíz: una anidada de
+    // Lucid es otro objeto sobre la misma raíz, y la conexión física la hereda
+    // otra trx cuando esta termina.
     const conn: object = await txClient.acquireConnection()
-    const state = connectionState(conn)
+    const root = rootTransactionClient(trx)
+    const state = transactionState(root)
     const parent = activeFrame.getStore()
-    const owner = enclosingFrameOn(parent, conn)
+    const owner = enclosingFrameOn(parent, root)
 
     let release!: () => void
     const mine = new Promise<void>((resolve) => (release = resolve))
     // Pendiente desde ya: una escritura que llegue mientras espera su turno
     // también se pone a la cola (ver `takeWriteTurn`).
-    pendingReads++
     state.reads++
     let previous: Promise<void>
     if (owner) {
       // Reentrada: un `read` (o un `log`) lanzado desde dentro de otro `read`
-      // sobre esta conexión. Esperar a la cola de la conexión sería esperarse a
+      // sobre esta transacción. Esperar a su cola sería esperarse a
       // sí mismo: va a la cola hija del `read` que lo contiene.
       previous = owner.childTail
       owner.childTail = previous.then(() => mine)
     } else {
-      // El turno de la conexión, solo mientras dure este `read`.
+      // El turno de la transacción, solo mientras dure este `read`.
       previous = state.tail
       state.tail = previous.then(() => mine)
     }
 
     await previous
     try {
-      return await this.#runInSavepoint(trx, txClient, conn, state, parent, fn)
+      return await this.#runInSavepoint(trx, txClient, conn, root, state, parent, fn)
     } finally {
-      pendingReads--
       state.reads--
       release()
     }
@@ -274,12 +281,13 @@ class ActorLabelContext {
     trx: TransactionClientContract,
     txClient: any,
     conn: object,
-    state: ConnectionState,
+    root: any,
+    state: TransactionState,
     parent: LabelFrame | undefined,
     fn: ReadFn<T>
   ): Promise<T> {
     const frame: LabelFrame = {
-      conn,
+      root,
       parent,
       owner: this,
       childTail: Promise.resolve(),
@@ -295,7 +303,7 @@ class ActorLabelContext {
 
     let opening!: Promise<unknown>
     inFrame(() => {
-      openWindow(state, frame, rootTransactionClient(trx))
+      openWindow(state, frame, root)
       opening = txClient.query(conn, `SAVEPOINT ${name}`)
     })
 

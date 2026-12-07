@@ -201,8 +201,11 @@ transaction:
   shared between events (memoized `ctx.read` promises, awaited from the resolver) don't deadlock.
 - What still blocks: **don't await, inside `fn`, anything that depends on another event** (for instance a
   shared cache entry whose `read` another event started). Your `read` holds the turn, the other one waits
-  for it, and yours waits for the other one: a deadlock. Likewise, a `fn` that never finishes blocks
-  every other `read` and every audit row written with that transaction.
+  for it, and yours waits for the other one: a deadlock. Likewise, a `fn` that never finishes keeps its
+  own `audit.log()` pending and blocks every other `read`, and every audit row written, on that
+  transaction and its nested ones, for as long as that transaction lives. Turns belong to the
+  transaction, not to the pooled connection: once you commit or roll it back, another transaction that
+  gets the same connection is not affected.
 - An audit write **with the transaction, inside `fn`** — `audit.log()`, `audit.activity()…log()` or
   `audit.write()` — is SQL that is not your read's own, written inside its savepoint. If `fn` then
   succeeds, both rows are kept (the savepoint is left open and dies at `COMMIT`, as below). If `fn` then
