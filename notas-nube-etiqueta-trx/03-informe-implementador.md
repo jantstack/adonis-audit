@@ -235,3 +235,196 @@ Ninguno. Solo se añadieron 4 tests; ninguna línea de los tests de la pasada an
   borré sus bases `audit_test_6781666d` (PG) y `audit_test_3150213a` (MySQL). Dos directorios `/tmp/audit-sqlite-*`
   de los rojos colgados en sqlite-file eran míos y los borré.
 - Final: cero bases `audit_test_%` en PG y MySQL, cero `/tmp/audit-*`, ningún proceso `bin/test.ts` vivo.
+
+---
+
+## Ronda C1-2 (modelo: opus)
+
+Partida: HEAD 626dae7 (código de 9b8e6d3), árbol limpio. Distingo **EJECUTADO** de **LEÍDO/DEDUCIDO**.
+
+### N1 — `activity().log()` y `write()` dentro de `fn` (EJECUTADO)
+- `src/audit_manager.ts:482`: todo `write()` corre bajo una marca propia (`activeOwner.run({}, …)`). Dentro de `fn`, su
+  fila es SQL ajeno, entre por `log()`, `activity()` o `write()`. La escritura final del propio `log()` cae fuera de sus
+  savepoints (ya cerrados por `settle`): no le afecta; sí es ajena para un `read` abierto de otro evento.
+- Tests `tests/actor_label.spec.ts:844` (bucle: `activity().log()` y `write()`).
+- Rojo contra 9b8e6d3 (sqlite `:memory:`), los dos: `AssertionError: el ROLLBACK TO se llevó la fila interior: no
+  puede callarse: expected true to be false`.
+
+### N2 — turno solo con `read` pendiente, suelto antes de los sinks (EJECUTADO)
+- `:71` `ConnectionState.reads`; `:86` contador global `pendingReads` (atajo sin `acquireConnection`);
+  `:248/:267` alta y baja en `#readInSavepoint` (desde que pide turno hasta que lo suelta).
+- `:152` `takeWriteTurn`: sin trx, sin `read` pendiente en la conexión, o dentro de `fn` de un `read` sobre ella ⇒
+  no espera. `:485` cubre solo `store.write` y se suelta en `finally` antes de los sinks.
+- Retirados `enterWritePhase`, `#done` y `#finished`; `finish()` solo cierra el ctx.
+- Ahora el turno lo toma toda escritura con trx, también sin resolutor o por `activity()`, cuando hay un `read`
+  pendiente.
+- Tests: `:862` (sink + `audit.log` con la misma trx, resolutor de un argumento, plazo 5 s), `:894` (`read` de otro
+  evento abierto; sink que registra con `read`), `:939` (dos escrituras sin `read` coordinadas por el store).
+- Rojo contra 9b8e6d3: los tres `✖ (5s)` por `withinMs` y después «el proceso salió sin que la suite terminara».
+- Intercalación `SAVEPOINT B → INSERT A → fallo de B`, `:974`, 3 variantes: A sin resolutor, con resolutor sin
+  `read`, con `read`. Contra 9b8e6d3 «A sin resolutor» terminaba con la fila de A perdida y B lanzando
+  Interleaved (no silencioso). Con N2 A espera al `read` de B.
+- **Carrera** (`:1027`): A pasa la comprobación con 0 `read`, B abre su savepoint, el INSERT de A cae en la ventana.
+  - Si B falla: B lanza `E_AUDIT_LABEL_INTERLEAVED`; A ya había terminado bien y su fila se va con el rollback que el
+    llamante debe hacer.
+  - Si B termina bien: queda sin RELEASE con sondeo (cara 1, test existente; no repetido para la carrera: DEDUCIDO).
+- 1.0.0 comparado solo LEYENDO: allí no había turnos; sinks y stores reentrantes no esperaban a nadie.
+
+### Mutantes (EJECUTADOS; restaurados con `cp` + `cmp` ok)
+- Nuevos:
+  - `write_sin_marca` muere en los 2 tests N1.
+  - `turno_retenido_sinks` muere en `:894` (primer rojo; los siguientes son cascada del cuelgue con pool 1/1).
+    `:862` NO lo mata: sin `read` pendiente no hay turno.
+  - `turno_sin_read` muere en `:939`.
+- Anteriores que siguen muriendo: `sin_savepoint`, `siempre_rollback_to`, `nombre_fijo`, `sin_cola`,
+  `read_undefined`, `supports_despues`, `knex_transaction`, `ajenas_release`, `ajenas_no_lanza`, `no_espera`
+  (ahora por la etiqueta), `sin_reentrada`, `ajeno_por_descendencia`, `sin_turno_escritura` (patrón nuevo; muere en
+  criterio 5) y `sin_sondeo` (en PG, filtrado).
+- **Sobrevive `sin_marca_propia`** (la marca de `log()`). Lo di por equivalente (DEDUCIDO) y **era un error**: el
+  segundo reataque encontró un caso que lo distingue. Ver «Corrección M-A»: el test B-A lo mata.
+- Obsoletos: `turno_resolutor` y `sin_reentrada_resolutor` (el código que mutaban ya no existe).
+
+### Docs (N3, N4, N5)
+- README `:195-216`, `:233` y CHANGELOG `:47-56`, `:83`, `:96`: la caché compartida no bloquea salvo si se espera
+  DENTRO de `fn` algo de otro evento (N3: LEÍDO de 06, no re-ejecutado). Un `fn` que no termina bloquea los `read` y
+  las filas de esa trx (N4). Las escrituras del resolutor concurrentes con un `read` suyo que falla pueden
+  deshacerse (N5: DEDUCIDO). «Pays nothing» queda acotado: solo espera si hay un `read` pendiente de otro evento.
+
+### Puertas (EJECUTADAS, en serie)
+| Puerta | Resultado |
+|---|---|
+| typecheck | ok |
+| `:memory:` | 102 + 1 skipped |
+| sqlite-file | 103/103 |
+| PG | 103/103 |
+| MySQL | 103/103 |
+| build | ok (`build/` borrado) |
+| purity | ok |
+
+Limpieza: sin BDs `audit_test_%`, sin `/tmp/audit-*` y sin procesos de test.
+
+Incidencia: una vez lancé por error 7 ejecuciones `:memory:` en paralelo. Ninguna dejó BD ni proceso.
+
+Ningún assert existente cambió: el diff del spec solo añade líneas. Formato: el repo no tiene configuración de
+prettier y HEAD no está formateado con la por defecto; no formateé.
+
+---
+
+## Corrección M-A (modelo: opus)
+
+Partida: `d68f637`. Lo marcado EJECUTADO se corrió; lo DEDUCIDO solo se razonó.
+
+### M-A — estado por transacción raíz (EJECUTADO)
+
+**Arreglo elegido: clave por transacción raíz.** Es el cliente knex de la raíz, que ya calcula
+`rootTransactionClient`; no se usa la conexión física. Lo prefiero a `isCompleted` por tres motivos:
+- Cierra también el `read` de `trx2`, que con la clave por conexión se colgaba igual.
+- No depende de cuándo knex marca la trx como completada.
+- Elimina el contador global `pendingReads`: la búsqueda es síncrona y sin `acquireConnection`, así que no queda
+  nada global que un `fn` colgado deje mayor que 0.
+
+Cambios en `src/audit_manager.ts`:
+
+| Línea | Cambio |
+|---|---|
+| `:92` | `transactions` sustituye a `connections` |
+| `:159-161` | `takeWriteTurn` busca el estado de la raíz |
+| `:248` | `#readInSavepoint` usa la raíz como clave |
+| `:257`, `:275` | alta y baja de `state.reads` |
+
+Los savepoints siguen yendo por `conn`. Las anidadas de Lucid y los savepoints de knex comparten raíz
+(`transactor.parentTransaction`), así que comparten estado. Los tests de anidada, intercalación y carrera siguen verdes.
+
+Test `tests/actor_label.spec.ts:1097`, con plazo de 5 s:
+- Escenario: un `fn` que no termina en `trx1`, después `rollback` de `trx1`. `trx2` se fuerza sobre la MISMA conexión
+  física (pool 1/1 en `:memory:`; en los demás se abren trx hasta que una cae en ella).
+- En `trx2` terminan tres `log`: sin resolutor, con resolutor de un argumento y con `read`.
+- Rojo contra `d68f637` en `:memory:` y en PG: `Error: M-A segunda trx: no terminó en 5000 ms (¿colgado?)`.
+
+### B-A — `sin_marca_propia` no es equivalente (EJECUTADO)
+
+Test `:1154`: un `log` interior cuyo resolutor de un argumento escribe con la trx y cuyo store lanza sin SQL; `fn` lo
+atrapa y después falla. El `log` exterior lanza `E_AUDIT_LABEL_INTERLEAVED`.
+
+### Mutantes (`:memory:`; restaurados con `cmp` ok)
+
+| Mutante | Lo mata | Mensaje / nota |
+|---|---|---|
+| `clave_por_conexion` | M-A | el mismo rojo |
+| `sin_marca_propia` | B-A | `el ROLLBACK TO se llevó la escritura del resolutor interior: no puede callarse` |
+| `write_sin_marca` | los 2 N1 | |
+| `turno_retenido_sinks` | `:894` (N2) | |
+| `turno_sin_read` | `:939` (N2) | patrón actualizado |
+
+### Docs (EJECUTADO)
+
+README `:204-208` y CHANGELOG `:55-59`. Un `fn` que no termina deja pendiente su `audit.log()` y bloquea los
+`read` y las filas de esa transacción y sus anidadas mientras vive. Tras el commit o el rollback, otra trx sobre la
+misma conexión no se ve afectada.
+
+### Puertas (EJECUTADAS, en serie)
+
+| Puerta | Resultado |
+|---|---|
+| typecheck | ok |
+| `:memory:` | 104 + 1 omitido |
+| sqlite-file | 105/105 |
+| PG | 105/105 |
+| MySQL | 105/105 |
+| build | ok |
+| purity | ok |
+
+Limpieza: sin BDs, sin `/tmp/audit-*` y sin procesos de test. Ningún assert existente cambió.
+
+### DEDUCIDO
+
+- El M-A no se re-ejecutó contra `d68f637` en sqlite-file ni en MySQL (lo comprobó el auditor).
+- El estado de una raíz terminada con un `fn` colgado queda en el WeakMap hasta que se libera; no afecta a nadie más.
+
+---
+
+## Corrección M-B (modelo: opus)
+
+Partida: `da52f5b`. Todo lo de esta sección está EJECUTADO.
+
+### Arreglo (`src/audit_manager.ts`)
+
+- `:162` `takeWriteTurn`: con una trx sin `knexClient` no hay turno, y la fila llega al store como en 1.0.0.
+- `:244` `#readInSavepoint`: con una trx así, `ctx.read`:
+  - NO corre `fn`;
+  - pone `rolledBack`;
+  - rechaza con un `Error` claro («ctx.read necesita una transacción de Lucid (con `knexClient`)…»).
+
+  Es decir, falla como cualquier `read`: la etiqueta queda en `null` aunque el resolutor se trague el error, y el `log`
+  sigue.
+
+### Tests (`tests/actor_label.spec.ts:1206`)
+
+Dos tests, con `MemoryTxStore` y una trx `{}`:
+1. `write()` y `log()` (sin resolutor y con resolutor de un argumento) entregan la fila al store.
+2. `ctx.read` sobre esa trx falla como cualquier `read`.
+
+Rojo de los dos contra `da52f5b`: `TypeError: Cannot read properties of undefined (reading 'parentTransaction')`.
+
+### Mutantes (`:memory:`, restaurados con `cmp` ok)
+
+| Mutante | Resultado |
+|---|---|
+| `sin_guarda_knex` | lo matan los 2 tests |
+| `sin_guarda_read` | lo mata el test 2: «un error claro, no un TypeError opaco» |
+
+### Puertas (en serie)
+
+| Puerta | Resultado |
+|---|---|
+| typecheck | ok |
+| `:memory:` | 106 + 1 omitido |
+| sqlite-file | 107/107 |
+| PG | 107/107 |
+| MySQL | 107/107 |
+| build | ok |
+| purity | ok |
+
+Limpieza: sin BDs, sin `/tmp/audit-*` y sin procesos de test.
+
+Ningún assert existente cambió. No toqué la documentación.
