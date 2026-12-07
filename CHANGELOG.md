@@ -33,27 +33,38 @@ are swallowed, the symptom was slow requests and `null` names in the trail, with
   ```
 
   With a transaction, `fn` runs inside a raw savepoint with a unique name (`audit_lbl_<n>_<random>`),
-  opened only when you call `read`. If a query inside `fn` fails — even one your resolver catches —
-  the package rolls back to that savepoint, the label is `null`, and your transaction stays healthy,
-  also on PostgreSQL (where a failed query otherwise aborts the whole transaction, `25P02`). Without a
-  transaction, `read` runs `fn(undefined)` and no extra SQL at all. Reads on the same connection are
-  queued; a `read` inside a `read`, or an `audit.log()` on the same transaction from inside the resolver or `fn`, does not deadlock; `audit.log()`
-  waits for every `read` the resolver started (awaited or not) before writing the row, and a `read`
-  started afterwards is rejected without running SQL. If the savepoint cannot be opened or rolled back
-  to, `audit.log()` throws that error even if the resolver swallowed it.
+  opened only when you call `read`. If `fn` throws, the package rolls back to that savepoint, the label
+  is `null`, and your transaction stays healthy on every engine, also on PostgreSQL (where a failed query
+  otherwise aborts the whole transaction, `25P02`). If a query fails but `fn` catches it and returns: on
+  PostgreSQL the savepoint is aborted anyway, so it is rolled back and the label is `null`; on SQLite and
+  MySQL nothing was aborted, the savepoint is released and the resolver's label is kept. `read` is for
+  reading: whatever `fn` writes is undone if `fn` fails. Without a transaction, `read` runs
+  `fn(undefined)` and no extra SQL at all. `audit.log()` waits for every `read` the resolver started
+  (awaited or not) before writing the row, and a `read` started afterwards is rejected without running
+  SQL. If the savepoint cannot be opened or rolled back to, `audit.log()` throws that error even if the
+  resolver swallowed it. The savepoint statements go through knex's transaction client: they appear on
+  knex's `query` event, not on Lucid's `db:query` event nor in its `debug` output.
+- **Turns on the connection.** Each `read` holds the transaction's connection while its savepoint is
+  open, and each event that resolved its label with a transaction holds it while its row is written.
+  The resolver's own code never holds it: two events in a `Promise.all` don't cross their savepoints, a
+  label cache shared between events (memoized `ctx.read` promises) doesn't deadlock, and a `read` inside a
+  `read`, or an `audit.log()` from inside the resolver, doesn't deadlock either.
 - **`AuditActorLabelContext`** type, exported from the package root and from
   `@jantstack/adonis-audit/types`.
 - **`InterleavedActorLabelError`** (`E_AUDIT_LABEL_INTERLEAVED`, status 500), exported from the package
-  root. `audit.log()` throws it when a label read failed while **your own code ran other SQL on the same
-  transaction** inside the read's savepoint window: rolling back to the savepoint undid that work too.
-  The read's original error is in `cause`. Roll the transaction back.
+  root. `audit.log()` throws it when a label read failed while **SQL that did not come from the same
+  resolver** ran on the same transaction inside the read's savepoint window — your own concurrent work,
+  another event, or an `audit.log()` with the transaction called inside `fn` — so rolling back to the
+  savepoint undid that work too. SQL from the same resolver (for instance, an outer `read` querying while
+  an inner `read` fails) does not count: the label is just `null`. The read's original error is in
+  `cause`. Roll the transaction back.
 
 ### Declared residue: don't mix `ctx.read` with concurrent work on the same transaction
 
 `RELEASE x` and `ROLLBACK TO x` act on everything run on the connection after savepoint `x`, whoever
 ran it. If you put a sibling write or a nested transaction in a `Promise.all` with an event whose
-resolver uses `ctx.read`, on the same transaction, the package watches the connection while the
-savepoint is open and:
+resolver uses `ctx.read`, on the same transaction — or call `audit.log()` with the transaction inside
+`fn` — the package watches the connection while the savepoint is open and:
 
 - **when the read succeeds**, it does not release the savepoint (it dies at `COMMIT`), so your sibling
   nested transaction keeps its own savepoint and its data is committed. Before leaving it open it runs
@@ -65,12 +76,10 @@ savepoint is open and:
 
 ### Changed
 
-- `audit.log()` now checks `store.supportsTransactions` **before** resolving the actor label, so with a
-  transaction and a non-transactional store `NonTransactionalStoreError` is thrown before your resolver
-  runs any query. `write()` still checks it too.
-- While an event's resolver has read through a transaction, that event keeps the connection's turn
-  until its row is written: a second `audit.log()` on the same transaction opens its savepoint after
-  that, so the two events never see each other's SQL as foreign work.
+- `audit.log()` now checks `store.supportsTransactions` **first**: with a transaction and a
+  non-transactional store, `NonTransactionalStoreError` is thrown before `resolveActor()`, before the
+  actor's morph is read (`MissingMorphNameError` can no longer come out first) and before your label
+  resolver runs any query. `write()` still checks it too.
 
 ### Unchanged
 

@@ -643,6 +643,159 @@ test.group('resolveActorLabel · trabajo concurrente del llamante (fallo tragado
 })
 
 /**
+ * Ronda C1 (auditoría de E1). Lo «ajeno» para un savepoint de etiqueta es el
+ * SQL de OTRA resolución (otro evento, un `log` lanzado dentro de `fn`) o del
+ * llamante; el del propio resolutor, en cualquiera de sus `read`, no lo es.
+ * Y el turno de la conexión cubre cada `read` y la escritura de la fila, nunca
+ * el resolutor entero.
+ */
+test.group('resolveActorLabel · ronda C1', () => {
+  /** Monta C1: dentro de `fn`, un `log` con la trx de `fn`; después, `fn` falla. */
+  async function logInsideFailingFn(trx: TransactionClientContract) {
+    const [outer, inner] = [uniqueEvent('c1-exterior'), uniqueEvent('c1-dentro')]
+    const innerAudit = manager({})
+    let innerResolved = false
+    const audit = manager({
+      resolveActorLabel: (_a, ctx) =>
+        ctx.read(async (client) => {
+          await innerAudit.log(inner, null, { trx: client, actor: actorRef('dentro') })
+          innerResolved = true
+          await failingQuery(client!)
+          return 'nunca'
+        }),
+    })
+    const outcome = await audit.log(outer, null, { trx, actor: actorRef('fuera') }).then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error })
+    )
+    return { outer, inner, outcome, innerResolved: () => innerResolved }
+  }
+
+  test('C1: un `log` con trx dentro de `fn` y después un fallo de `fn` ⇒ el `log` exterior LANZA E_AUDIT_LABEL_INTERLEAVED; si el llamante revierte, no queda nada a medias', async ({
+    assert,
+  }) => {
+    const trx = await db.transaction()
+    let result!: Awaited<ReturnType<typeof logInsideFailingFn>>
+    try {
+      result = await withinMs(logInsideFailingFn(trx), 5000, 'C1')
+    } finally {
+      // El llamante reacciona al error como se le pide: revierte.
+      if (!trx.isCompleted) await trx.rollback()
+    }
+    assert.isTrue(result.innerResolved(), 'el `log` interior había terminado bien')
+    assert.isFalse(result.outcome.ok, 'el ROLLBACK TO se llevó la fila del `log` interior: no puede callarse')
+    const error = (result.outcome as any).error
+    assert.instanceOf(error, InterleavedActorLabelError)
+    assert.equal(error.code, 'E_AUDIT_LABEL_INTERLEAVED')
+    assert.isNull(await auditRow(result.outer))
+    assert.isNull(await auditRow(result.inner))
+  }).timeout(15_000)
+
+  test('C1: si el llamante confirma pese al error, el estado es coherente: ni la fila exterior ni la interior (y se le avisó)', async ({
+    assert,
+  }) => {
+    const trx = await db.transaction()
+    let result!: Awaited<ReturnType<typeof logInsideFailingFn>>
+    let later = ''
+    try {
+      result = await withinMs(logInsideFailingFn(trx), 5000, 'C1 confirmando')
+      // La trx sigue sana: el llamante puede seguir escribiendo y confirmar.
+      later = await insertAccount(trx, 'Tras el aviso')
+      await trx.commit()
+    } finally {
+      if (!trx.isCompleted) await trx.rollback().catch(() => {})
+    }
+    assert.isFalse(result.outcome.ok, 'se avisó al llamante')
+    assert.instanceOf((result.outcome as any).error, InterleavedActorLabelError)
+    assert.isNull(await auditRow(result.outer), 'el `log` exterior lanzó antes de escribir')
+    assert.isNull(await auditRow(result.inner), 'la fila interior se deshizo, y el error lo dijo')
+    assert.isTrue(await accountExists(later), 'la trx del llamante quedó sana')
+  }).timeout(15_000)
+
+  test('M2: un `read` interior que falla mientras el `read` exterior del MISMO resolutor consulta NO lanza: etiqueta null y la fila se escribe', async ({
+    assert,
+  }) => {
+    const event = uniqueEvent('m2')
+    const outcome = await withinMs(
+      inTrx(async (trx) => {
+        const uuid = await insertAccount(trx, 'Mismo Resolutor')
+        const audit = manager({
+          resolveActorLabel: (_a, ctx) =>
+            ctx.read(async (client) => {
+              const innerOpen = deferred()
+              const outerQueried = deferred()
+              const inner = ctx.read(async (c) => {
+                innerOpen.resolve()
+                await outerQueried.promise
+                await failingQuery(c!)
+                return 'nunca'
+              })
+              await innerOpen.promise
+              // Consulta del read EXTERIOR dentro de la ventana del interior.
+              const row: any = await client!.from('test_accounts').where('uuid', uuid).first()
+              outerQueried.resolve()
+              await inner.catch(() => null)
+              return row?.display_name ?? null
+            }),
+        })
+        return audit.log(event, null, { trx, actor: actorRef(uuid) }).then(
+          () => ({ ok: true as const }),
+          (error: unknown) => ({ ok: false as const, error })
+        )
+      }),
+      5000,
+      'M2'
+    )
+    assert.isTrue(outcome.ok, 'todo el SQL era del propio resolutor')
+    const row = await auditRow(event)
+    assert.isNotNull(row, 'la fila se escribe')
+    assert.isNull(row!.name, 'la lectura que volvió a su savepoint deja la etiqueta en null')
+  }).timeout(15_000)
+
+  test('A1: dos `log` en Promise.all sobre la misma trx con una caché de `ctx.read` compartida entre eventos no se cuelgan', async ({
+    assert,
+  }) => {
+    const [eventA, eventB] = [uniqueEvent('a1-a'), uniqueEvent('a1-b')]
+    await withinMs(
+      inTrx(async (trx) => {
+        const a = await insertAccount(trx, 'Ana')
+        const b = await insertAccount(trx, 'Bea')
+        const org = await insertAccount(trx, 'Org')
+        const cache = new Map<string, Promise<string | null>>()
+        const memo = (key: string, load: () => Promise<string | null>) => {
+          if (!cache.has(key)) cache.set(key, load())
+          return cache.get(key)!
+        }
+        const bRegistered = deferred()
+        const audit = manager({
+          resolveActorLabel: async (actor, ctx) => {
+            const uuid = (actor as any).uuid
+            if (uuid === a) {
+              // A lee su usuario (toma el turno) y, cuando B ya registró la
+              // org en la caché, la pide: acierta y espera la lectura de B.
+              const user = await readDisplayName(ctx, a)
+              await bRegistered.promise
+              return `${user}@${await memo('org', () => readDisplayName(ctx, org))}`
+            }
+            const orgName = memo('org', () => readDisplayName(ctx, org))
+            bRegistered.resolve()
+            return `${await readDisplayName(ctx, b)}@${await orgName}`
+          },
+        })
+        await Promise.all([
+          audit.log(eventA, null, { trx, actor: actorRef(a) }),
+          audit.log(eventB, null, { trx, actor: actorRef(b) }),
+        ])
+      }),
+      5000,
+      'A1'
+    )
+    assert.equal((await auditRow(eventA))?.name, 'Ana@Org')
+    assert.equal((await auditRow(eventB))?.name, 'Bea@Org')
+  }).timeout(15_000)
+})
+
+/**
  * La ráfaga: tantas operaciones simultáneas como conexiones, cada una con su
  * trx abierta y registrando un evento cuyo resolutor lee por `ctx.read`. Si la
  * lectura fuera por el pool, se esperarían entre ellas hasta agotar el plazo

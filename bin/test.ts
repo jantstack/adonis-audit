@@ -11,6 +11,8 @@
 
 import { assert } from '@japa/assert'
 import { configure, processCLIArgs, run } from '@japa/runner'
+import { rmSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { bootApp } from '../tests/helpers/app.js'
 import type { TestApp } from '../tests/helpers/app.js'
 import { createAuditSchema } from '../tests/helpers/schema.js'
@@ -43,6 +45,10 @@ process.on('exit', (code) => {
   if (!finished && code === 0) {
     process.stderr.write('\n[suite] el proceso salió sin que la suite terminara (¿un caso colgado?): rojo.\n')
     process.exitCode = 1
+    // Aquí solo vale trabajo síncrono: el fichero de sqlite-file sí se puede
+    // borrar; una base PG/MySQL quedaría huérfana (se avisa).
+    if (app?.engine === 'sqlite-file') rmSync(dirname(app.database), { recursive: true, force: true })
+    else if (app && app.engine !== 'sqlite') process.stderr.write(`[suite] base sin borrar: ${app.database}\n`)
   }
 })
 

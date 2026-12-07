@@ -154,13 +154,20 @@ export async function bootApp(): Promise<TestApp> {
   const db = makeDatabase(app, connection)
   app.container.singleton(Database, () => db)
 
-  await app.boot()
+  try {
+    await app.boot()
 
-  BaseModel.useAdapter(db.modelAdapter())
+    BaseModel.useAdapter(db.modelAdapter())
 
-  if (engine === 'sqlite-file') {
-    // WAL: lectores y un escritor a la vez sobre el fichero.
-    await db.rawQuery('PRAGMA journal_mode = WAL')
+    if (engine === 'sqlite-file') {
+      // WAL: lectores y un escritor a la vez sobre el fichero.
+      await db.rawQuery('PRAGMA journal_mode = WAL')
+    }
+  } catch (error) {
+    // La base ya está creada: si el arranque falla, nadie llamaría a `teardown`.
+    await db.manager.closeAll().catch(() => {})
+    await destroy().catch(() => {})
+    throw error
   }
 
   let torn = false

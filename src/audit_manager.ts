@@ -32,11 +32,16 @@ function isFullModel(value: AuditTarget): value is AuditableModel {
 // DESPUÉS de `x` en la misma conexión, y `ROLLBACK TO x` deshace además lo que
 // se ejecutó desde `x`, sea de quien sea. Por eso:
 //
-//  - los `read` sobre la misma CONEXIÓN van en cola (no se cruzan entre sí);
+//  - la conexión tiene un TURNO: lo toma cada `read` (lo suelta al cerrar su
+//    savepoint) y la escritura de la fila de cada evento que resolvió etiqueta
+//    con trx (de `settle()` a `finish()`). Nunca el resolutor entero: mientras
+//    corre código del usuario fuera de un `read`, el turno está libre;
 //  - un `read` dentro de otro (o un `log` dentro de `fn`) va a una cola hija:
 //    esperar a la cola de la conexión sería esperarse a sí mismo;
 //  - mientras el savepoint está abierto se escucha el SQL de la conexión, y lo
-//    que no venga de este `read` (ni de lo que él lanzó) es trabajo AJENO;
+//    que no salga de la MISMA resolución (el mismo resolutor, en cualquiera de
+//    sus `read`) es trabajo AJENO: el del llamante, el de otro evento y el de
+//    un `log` lanzado dentro de `fn`, que es otro evento;
 //  - con trabajo ajeno, un éxito NO libera el savepoint (muere en el COMMIT) y
 //    un fallo, que obliga a volver a él, hace que `log` lance.
 //
@@ -50,7 +55,9 @@ interface LabelFrame {
   readonly conn: object
   readonly parent: LabelFrame | undefined
   childTail: Promise<void>
-  /** Pasó por la conexión SQL que no salió de este `read` ni de sus descendientes. */
+  /** La resolución que abrió el savepoint: su SQL es el único que no es ajeno. */
+  readonly owner: object
+  /** Pasó por la conexión SQL de otra resolución, de otro evento o del llamante. */
   foreign: boolean
   /** Ya cerró su savepoint: un trabajo que lo sobreviva no hereda su cola hija. */
   closed: boolean
@@ -65,8 +72,13 @@ interface ConnectionState {
 }
 
 const activeFrame = new AsyncLocalStorage<LabelFrame>()
-/** La resolución de etiqueta en curso (el resolutor y todo lo que lanza). */
-const activeResolution = new AsyncLocalStorage<ActorLabelContext>()
+/**
+ * A quién pertenece el SQL en curso: cada `log()` corre bajo una marca propia
+ * (su `ActorLabelContext`, o un objeto vacío si no resuelve etiqueta), y lo
+ * que lanza la hereda. Un `log` dentro de `fn` pone la suya: su SQL es ajeno
+ * para el `read` que lo contiene.
+ */
+const activeOwner = new AsyncLocalStorage<object>()
 const connections = new WeakMap<object, ConnectionState>()
 let savepointCounter = 0
 
@@ -83,13 +95,6 @@ function connectionState(conn: object): ConnectionState {
     connections.set(conn, state)
   }
   return state
-}
-
-function descendsFrom(frame: LabelFrame | undefined, ancestor: LabelFrame): boolean {
-  for (let current = frame; current; current = current.parent) {
-    if (current === ancestor) return true
-  }
-  return false
 }
 
 /** El `read` abierto más cercano, en la cadena de `frame`, que va sobre `conn`. */
@@ -122,9 +127,9 @@ function openWindow(state: ConnectionState, frame: LabelFrame, root: any): void 
   if (!state.listener) {
     state.client = root
     state.listener = () => {
-      const current = activeFrame.getStore()
+      const owner = activeOwner.getStore()
       for (const open of state.open) {
-        if (!descendsFrom(current, open)) open.foreign = true
+        if (owner !== open.owner) open.foreign = true
       }
     }
     root.on('query', state.listener)
@@ -157,21 +162,15 @@ class ActorLabelContext {
 
   #event: string
   #trx: TransactionClientContract | undefined
-  /** La resolución dentro de la que se registró este evento (un `log` lanzado desde otro resolutor). */
-  #outer: ActorLabelContext | undefined
   #pending: Promise<unknown>[] = []
   #closed = false
-  #ended = false
-  /** Cola propia por conexión: los `read` sucesivos de ESTE evento, en orden. */
-  #turns = new Map<object, Promise<void>>()
   #finished!: () => void
-  /** Se resuelve cuando el evento está escrito (o falló): ahí cede el turno de la conexión. */
+  /** Se resuelve cuando el evento está escrito (o falló): ahí suelta el turno de escritura. */
   #done = new Promise<void>((resolve) => (this.#finished = resolve))
 
   constructor(event: string, trx: TransactionClientContract | undefined) {
     this.#event = event
     this.#trx = trx
-    this.#outer = activeResolution.getStore()
     this.api = Object.freeze({ read: <T>(fn: ReadFn<T>) => this.read(fn) })
   }
 
@@ -201,28 +200,28 @@ class ActorLabelContext {
     this.#closed = true
   }
 
-  /** El evento ya está escrito (o no se pudo): cede el turno de cada conexión que tomó. */
+  /** El evento ya está escrito (o no se pudo): suelta el turno de escritura, si lo tomó. */
   finish(): void {
     this.#closed = true
-    this.#ended = true
     this.#finished()
   }
 
-  /** Ejecuta el resolutor marcado como parte de ESTA resolución. */
-  run<R>(work: () => R): R {
-    return activeResolution.run(this, work)
-  }
-
   /**
-   * Quién tiene el turno de `conn`: este evento, o uno que lo contiene (un
-   * `log` lanzado desde su resolutor). Esperar al turno de la conexión
-   * teniéndolo un ancestro sería esperarse a sí mismo.
+   * Fase de escritura: con trx, toma el turno de la conexión hasta `finish()`,
+   * para que la fila de este evento no caiga dentro de la ventana del
+   * savepoint de otro (sería SQL ajeno para él). No espera código del usuario:
+   * solo a los `read` abiertos de otros eventos. Dentro de `fn` de un `read`
+   * sobre esta conexión no se toma: esperarlo sería esperarse a sí mismo, y su
+   * fila ya cuenta como ajena para ese `read`.
    */
-  #turnHolder(conn: object): ActorLabelContext | undefined {
-    for (let current: ActorLabelContext | undefined = this; current; current = current.#outer) {
-      if (!current.#ended && current.#turns.has(conn)) return current
-    }
-    return undefined
+  async enterWritePhase(): Promise<void> {
+    if (!this.#trx) return
+    const conn: object = await (this.#trx.knexClient as any).client.acquireConnection()
+    if (enclosingFrameOn(activeFrame.getStore(), conn)) return
+    const state = connectionState(conn)
+    const previous = state.tail
+    state.tail = previous.then(() => this.#done)
+    await previous
   }
 
   #fail(error: unknown): void {
@@ -248,18 +247,10 @@ class ActorLabelContext {
       // sí mismo: va a la cola hija del `read` que lo contiene.
       previous = owner.childTail
       owner.childTail = previous.then(() => mine)
-    } else if (this.#turnHolder(conn)) {
-      // Otro `read` de este mismo evento, o de un `log` lanzado desde el
-      // resolutor de un evento que ya tiene el turno: va detrás de sus `read`.
-      const holder = this.#turnHolder(conn)!
-      previous = holder.#turns.get(conn)!
-      holder.#turns.set(conn, previous.then(() => mine))
     } else {
-      // Primer `read` del evento en esta conexión: toma el turno, y no lo
-      // suelta hasta que la fila del evento esté escrita.
+      // El turno de la conexión, solo mientras dure este `read`.
       previous = state.tail
-      state.tail = previous.then(() => this.#done)
-      this.#turns.set(conn, previous.then(() => mine))
+      state.tail = previous.then(() => mine)
     }
 
     await previous
@@ -278,16 +269,23 @@ class ActorLabelContext {
     parent: LabelFrame | undefined,
     fn: ReadFn<T>
   ): Promise<T> {
-    const frame: LabelFrame = { conn, parent, childTail: Promise.resolve(), foreign: false, closed: false }
+    const frame: LabelFrame = {
+      conn,
+      parent,
+      owner: this,
+      childTail: Promise.resolve(),
+      foreign: false,
+      closed: false,
+    }
     const name = savepointName()
     // Por el cliente knex de la trx y no por `trx.rawQuery`: así la decisión
     // (¿hubo SQL ajeno?) y la emisión del cierre van en el mismo tick, sin un
     // `await` en medio por el que se cuele una consulta del llamante.
-    const sql = (statement: string): Promise<unknown> =>
-      activeFrame.run(frame, () => txClient.query(conn, statement))
+    const inFrame = <R>(work: () => R): R => activeOwner.run(this, () => activeFrame.run(frame, work))
+    const sql = (statement: string): Promise<unknown> => inFrame(() => txClient.query(conn, statement))
 
     let opening!: Promise<unknown>
-    activeFrame.run(frame, () => {
+    inFrame(() => {
       openWindow(state, frame, rootTransactionClient(trx))
       opening = txClient.query(conn, `SAVEPOINT ${name}`)
     })
@@ -304,7 +302,7 @@ class ActorLabelContext {
 
       let failure: unknown
       try {
-        const result = await activeFrame.run(frame, async () => fn(trx))
+        const result = await inFrame(async () => fn(trx))
         if (frame.foreign) {
           // Con SQL ajeno en la ventana, liberar destruiría los savepoints que
           // el llamante abrió después del nuestro: se deja, y muere en el
@@ -404,14 +402,24 @@ export class AuditManager {
 
     const resolved = 'actor' in options ? actor : this.#config.resolveActor?.()
 
-    // El ctx de la etiqueta vive hasta que la fila está escrita: si el
-    // resolutor leyó por la trx, este evento conserva el turno de la conexión
-    // hasta entonces, y otro `log` sobre la misma trx no abre su savepoint
-    // mientras este escribe (si lo hiciera, esta fila sería SQL ajeno en su
-    // ventana).
+    // El ctx de la etiqueta vive hasta que la fila está escrita (ver
+    // `enterWritePhase`). Es también la marca del SQL de este evento.
     const labels =
       resolved && this.#config.resolveActorLabel ? new ActorLabelContext(event, writeOptions.trx) : undefined
 
+    return activeOwner.run(labels ?? {}, () =>
+      this.#logOwned(event, entity, resolved, labels, { current, previous, description, batchId, ...writeOptions })
+    )
+  }
+
+  async #logOwned(
+    event: string,
+    entity: AuditTarget | null | undefined,
+    resolved: AuditTarget | null | undefined,
+    labels: ActorLabelContext | undefined,
+    options: Omit<AuditLogOptions, 'actor'>
+  ): Promise<void> {
+    const { current, previous, description, batchId, ...writeOptions } = options
     try {
       const builder = this.activity().making(event)
 
@@ -421,6 +429,7 @@ export class AuditManager {
 
         const label = labels ? await this.#resolveLabel(resolved, labels) : null
         if (label) builder.named(label)
+        await labels?.enterWritePhase()
       }
 
       if (entity) {
@@ -472,7 +481,7 @@ export class AuditManager {
   async #resolveLabel(actor: AuditActorRef | AuditableModel, ctx: ActorLabelContext): Promise<string | null> {
     let label: string | null
     try {
-      label = (await ctx.run(() => this.#config.resolveActorLabel!(actor, ctx.api))) ?? null
+      label = (await this.#config.resolveActorLabel!(actor, ctx.api)) ?? null
     } catch {
       // Un nombre bonito no vale romper el registro del evento.
       label = null
