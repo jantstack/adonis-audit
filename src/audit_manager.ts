@@ -63,10 +63,12 @@ interface LabelFrame {
   closed: boolean
 }
 
-/** Estado por conexión física: la cola y los `read` con savepoint abierto. */
+/** Estado por conexión física: la cola, los `read` con savepoint abierto y los pendientes. */
 interface ConnectionState {
   tail: Promise<void>
   readonly open: Set<LabelFrame>
+  /** `read` lanzados sobre esta conexión que aún no soltaron su turno. */
+  reads: number
   client: any
   listener: ((query: unknown) => void) | undefined
 }
@@ -80,6 +82,8 @@ const activeFrame = new AsyncLocalStorage<LabelFrame>()
  */
 const activeOwner = new AsyncLocalStorage<object>()
 const connections = new WeakMap<object, ConnectionState>()
+/** `read` pendientes en todo el proceso: si es 0, una escritura no mira la conexión. */
+let pendingReads = 0
 let savepointCounter = 0
 
 /** `audit_lbl_<n>_<8 hex>`: casa con `^[a-z][a-z0-9_]*$` y no pisa un savepoint homónimo del llamante. */
@@ -91,7 +95,7 @@ function savepointName(): string {
 function connectionState(conn: object): ConnectionState {
   let state = connections.get(conn)
   if (!state) {
-    state = { tail: Promise.resolve(), open: new Set(), client: undefined, listener: undefined }
+    state = { tail: Promise.resolve(), open: new Set(), reads: 0, client: undefined, listener: undefined }
     connections.set(conn, state)
   }
   return state
@@ -137,6 +141,27 @@ function openWindow(state: ConnectionState, frame: LabelFrame, root: any): void 
   state.open.add(frame)
 }
 
+/**
+ * El turno de escritura de una fila de auditoría con trx. Solo se toma si hay
+ * un `read` pendiente en esa conexión: entonces la fila espera a que cierre,
+ * para no caer en la ventana de su savepoint (sería SQL ajeno para él). Sin
+ * `read` pendiente no se espera a nadie, como en 1.0.0. Dentro de `fn` de un
+ * `read` sobre esta conexión no se toma: sería esperarse a sí mismo, y la fila
+ * ya cuenta como ajena para ese `read`. Devuelve con qué soltarlo.
+ */
+async function takeWriteTurn(trx: TransactionClientContract | undefined): Promise<() => void> {
+  if (!trx || pendingReads === 0) return () => {}
+  const conn: object = await (trx.knexClient as any).client.acquireConnection()
+  const state = connections.get(conn)
+  if (!state || state.reads === 0 || enclosingFrameOn(activeFrame.getStore(), conn)) return () => {}
+  let release!: () => void
+  const mine = new Promise<void>((resolve) => (release = resolve))
+  const previous = state.tail
+  state.tail = previous.then(() => mine)
+  await previous
+  return release
+}
+
 function closeWindow(state: ConnectionState, frame: LabelFrame): void {
   state.open.delete(frame)
   if (state.open.size === 0 && state.listener) {
@@ -164,9 +189,6 @@ class ActorLabelContext {
   #trx: TransactionClientContract | undefined
   #pending: Promise<unknown>[] = []
   #closed = false
-  #finished!: () => void
-  /** Se resuelve cuando el evento está escrito (o falló): ahí suelta el turno de escritura. */
-  #done = new Promise<void>((resolve) => (this.#finished = resolve))
 
   constructor(event: string, trx: TransactionClientContract | undefined) {
     this.#event = event
@@ -200,28 +222,9 @@ class ActorLabelContext {
     this.#closed = true
   }
 
-  /** El evento ya está escrito (o no se pudo): suelta el turno de escritura, si lo tomó. */
+  /** El evento ya está escrito (o no se pudo): un `read` tardío ya no se ejecuta. */
   finish(): void {
     this.#closed = true
-    this.#finished()
-  }
-
-  /**
-   * Fase de escritura: con trx, toma el turno de la conexión hasta `finish()`,
-   * para que la fila de este evento no caiga dentro de la ventana del
-   * savepoint de otro (sería SQL ajeno para él). No espera código del usuario:
-   * solo a los `read` abiertos de otros eventos. Dentro de `fn` de un `read`
-   * sobre esta conexión no se toma: esperarlo sería esperarse a sí mismo, y su
-   * fila ya cuenta como ajena para ese `read`.
-   */
-  async enterWritePhase(): Promise<void> {
-    if (!this.#trx) return
-    const conn: object = await (this.#trx.knexClient as any).client.acquireConnection()
-    if (enclosingFrameOn(activeFrame.getStore(), conn)) return
-    const state = connectionState(conn)
-    const previous = state.tail
-    state.tail = previous.then(() => this.#done)
-    await previous
   }
 
   #fail(error: unknown): void {
@@ -240,6 +243,10 @@ class ActorLabelContext {
 
     let release!: () => void
     const mine = new Promise<void>((resolve) => (release = resolve))
+    // Pendiente desde ya: una escritura que llegue mientras espera su turno
+    // también se pone a la cola (ver `takeWriteTurn`).
+    pendingReads++
+    state.reads++
     let previous: Promise<void>
     if (owner) {
       // Reentrada: un `read` (o un `log`) lanzado desde dentro de otro `read`
@@ -257,6 +264,8 @@ class ActorLabelContext {
     try {
       return await this.#runInSavepoint(trx, txClient, conn, state, parent, fn)
     } finally {
+      pendingReads--
+      state.reads--
       release()
     }
   }
@@ -402,8 +411,8 @@ export class AuditManager {
 
     const resolved = 'actor' in options ? actor : this.#config.resolveActor?.()
 
-    // El ctx de la etiqueta vive hasta que la fila está escrita (ver
-    // `enterWritePhase`). Es también la marca del SQL de este evento.
+    // El ctx de la etiqueta vive hasta que la fila está escrita. Es también la
+    // marca del SQL de este evento.
     const labels =
       resolved && this.#config.resolveActorLabel ? new ActorLabelContext(event, writeOptions.trx) : undefined
 
@@ -429,7 +438,6 @@ export class AuditManager {
 
         const label = labels ? await this.#resolveLabel(resolved, labels) : null
         if (label) builder.named(label)
-        await labels?.enterWritePhase()
       }
 
       if (entity) {
@@ -467,15 +475,28 @@ export class AuditManager {
       previous: redact(entry.previous, this.redactionRules),
     }
 
-    await this.store.write(safe, options)
-
-    for (const sink of this.sinks) {
+    // Marca propia: dentro de `fn` de un `read`, esta fila es SQL ajeno para
+    // él, entre por `log()`, por `activity()` o por aquí. Si `fn` falla
+    // después, volver al savepoint se la lleva y el `log` exterior lo dice
+    // (E_AUDIT_LABEL_INTERLEAVED) en vez de callarlo.
+    return activeOwner.run({}, async () => {
+      // El turno cubre solo la escritura del store y se suelta antes de los
+      // sinks: un sink que registra con la misma trx no se espera a sí mismo.
+      const release = await takeWriteTurn(options?.trx)
       try {
-        await sink.emit(safe)
-      } catch (error) {
-        this.#reportSinkFailure(sink, safe, error)
+        await this.store.write(safe, options)
+      } finally {
+        release()
       }
-    }
+
+      for (const sink of this.sinks) {
+        try {
+          await sink.emit(safe)
+        } catch (error) {
+          this.#reportSinkFailure(sink, safe, error)
+        }
+      }
+    })
   }
 
   async #resolveLabel(actor: AuditActorRef | AuditableModel, ctx: ActorLabelContext): Promise<string | null> {

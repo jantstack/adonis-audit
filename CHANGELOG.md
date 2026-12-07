@@ -45,16 +45,22 @@ are swallowed, the symptom was slow requests and `null` names in the trail, with
   resolver swallowed it. The savepoint statements go through knex's transaction client: they appear on
   knex's `query` event, not on Lucid's `db:query` event nor in its `debug` output.
 - **Turns on the connection.** Each `read` holds the transaction's connection while its savepoint is
-  open, and each event that resolved its label with a transaction holds it while its row is written.
-  The resolver's own code never holds it: two events in a `Promise.all` don't cross their savepoints, a
-  label cache shared between events (memoized `ctx.read` promises) doesn't deadlock, and a `read` inside a
-  `read`, or an `audit.log()` from inside the resolver, doesn't deadlock either.
+  open. An audit row written with the transaction (through `log()`, `activity()` or `write()`) waits for
+  its turn only while a `read` is pending on that connection, and only for the store's write: the turn is
+  released before the sinks run, so a sink that logs with the same transaction doesn't hang (as in
+  1.0.0). The resolver's own code never holds the turn. Measured: two events in a `Promise.all` don't
+  cross their savepoints; a `read` inside a `read`, an `audit.log()` from inside the resolver, and a
+  label cache shared between events (memoized `ctx.read` promises awaited from the resolver) don't
+  deadlock. Still blocking: awaiting, **inside `fn`**, something that depends on another event (such as
+  a shared cache entry whose `read` another event started) deadlocks; a `fn` that never finishes blocks
+  every other `read` and every audit row written with that transaction.
 - **`AuditActorLabelContext`** type, exported from the package root and from
   `@jantstack/adonis-audit/types`.
 - **`InterleavedActorLabelError`** (`E_AUDIT_LABEL_INTERLEAVED`, status 500), exported from the package
   root. `audit.log()` throws it when a label read failed while **SQL that did not come from the same
   resolver** ran on the same transaction inside the read's savepoint window — your own concurrent work,
-  another event, or an `audit.log()` with the transaction called inside `fn` — so rolling back to the
+  another event, or an audit write with the transaction (`audit.log()`, `audit.activity()…log()` or
+  `audit.write()`) called inside `fn` — so rolling back to the
   savepoint undid that work too. SQL from the same resolver (for instance, an outer `read` querying while
   an inner `read` fails) does not count: the label is just `null`. The read's original error is in
   `cause`. Roll the transaction back.
@@ -74,6 +80,9 @@ resolver uses `ctx.read`, on the same transaction — or call `audit.log()` with
 - **when the read fails**, rolling back to the savepoint also undoes what you ran in between, so
   `audit.log()` throws `InterleavedActorLabelError` instead of carrying on with a `null` label.
 
+Not covered: SQL from the resolver itself, outside `fn`, concurrent with one of its own `read`s, counts
+as that read's own. If the `read` fails, rolling back may undo it and the label is just `null`.
+
 ### Changed
 
 - `audit.log()` now checks `store.supportsTransactions` **first**: with a transaction and a
@@ -84,7 +93,8 @@ resolver uses `ctx.read`, on the same transaction — or call `audit.log()` with
 ### Unchanged
 
 - A `resolveActorLabel` written for 1.0.0, with a single argument, keeps compiling and behaving as
-  before: no savepoint, no extra round trip. A resolver that ignores `ctx.read` pays nothing.
+  before: no savepoint, no extra round trip. Its row only waits if another event's `read` is pending on
+  the same transaction; with no `read` pending, nothing waits.
 - `ActivityBuilder` (`audit.activity()`), which never resolves a label.
 - Sinks: they still never receive a transaction.
 - The shape of the `activity_logs` row.

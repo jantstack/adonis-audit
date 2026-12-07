@@ -192,20 +192,30 @@ transaction:
   resolver returned.
 - `read` is for **reading**. Anything `fn` writes is undone if `fn` fails (that is what going back to the
   savepoint means).
-- The connection is handed out in turns: each `read` holds it while its savepoint is open, and each event
-  holds it while its row is written. Your resolver's own code never holds it, so two events in a
-  `Promise.all` don't cross their savepoints, a label cache shared between events doesn't deadlock, and a
-  `read` inside a `read` or an `audit.log()` from inside the resolver doesn't deadlock either.
-- An `audit.log()` **with the transaction, inside `fn`** is another event writing inside your read's
-  savepoint. If `fn` then succeeds, both rows are kept (the savepoint is left open and dies at `COMMIT`, as
-  below). If `fn` then fails, going back to the savepoint undoes that inner row, so the outer
-  `audit.log()` **throws** `InterleavedActorLabelError`. Better: log outside `fn`.
+- The connection is handed out in turns: each `read` holds it while its savepoint is open. An audit row
+  written with the transaction (through `audit.log()`, `activity()` or `write()`) waits for its turn
+  **only while a `read` is pending on that connection**, and only for the store's write: the turn is
+  released before the sinks run, so a sink that logs with the same transaction doesn't wait for itself.
+  Your resolver's own code never holds the turn. Measured: two events in a `Promise.all` don't cross
+  their savepoints; a `read` inside a `read`, an `audit.log()` from inside the resolver, and a label cache
+  shared between events (memoized `ctx.read` promises, awaited from the resolver) don't deadlock.
+- What still blocks: **don't await, inside `fn`, anything that depends on another event** (for instance a
+  shared cache entry whose `read` another event started). Your `read` holds the turn, the other one waits
+  for it, and yours waits for the other one: a deadlock. Likewise, a `fn` that never finishes blocks
+  every other `read` and every audit row written with that transaction.
+- An audit write **with the transaction, inside `fn`** — `audit.log()`, `audit.activity()…log()` or
+  `audit.write()` — is SQL that is not your read's own, written inside its savepoint. If `fn` then
+  succeeds, both rows are kept (the savepoint is left open and dies at `COMMIT`, as below). If `fn` then
+  fails, going back to the savepoint undoes that inner row, so the outer `audit.log()` **throws**
+  `InterleavedActorLabelError`. Better: write outside `fn`.
 - `audit.log()` waits for every `read` the resolver started before writing the row, even one it didn't
   `await`. A `read` started after that is rejected without running any SQL.
 - If the savepoint cannot be opened, or cannot be rolled back to, the transaction is no longer
   trustworthy: `audit.log()` **throws** that error, even if your resolver swallowed it.
 
-A resolver that never calls `ctx.read` pays nothing: no savepoint, no extra round trip.
+A resolver that never calls `ctx.read` opens no savepoint and adds no round trip. Its row only waits if
+**another** event's `read` is pending on the same transaction (until that savepoint closes); with no
+`read` pending, nothing waits, as in 1.0.0.
 
 **Don't mix `ctx.read` with concurrent work of your own on the same transaction.** `RELEASE` and
 `ROLLBACK TO` act on everything run on the connection after the savepoint, whoever ran it. The package
@@ -219,6 +229,11 @@ resolver (yours, another event's, or an `audit.log()` inside `fn`):
 - **when the read fails**, going back to the savepoint also undoes what you ran in between, so
   `audit.log()` **throws** `InterleavedActorLabelError` (`E_AUDIT_LABEL_INTERLEAVED`, the read's error in
   `cause`). Roll the transaction back; never carry on as if nothing happened.
+
+One gap the watch can't see: SQL **from your own resolver**, outside `fn`, running concurrently with one
+of its own `read`s, counts as the read's own. If that `read` fails, going back to its savepoint may undo
+that SQL too, and the label is just `null`. Don't write from the resolver; if you must, not while one of
+its `read`s is in flight.
 
 ---
 

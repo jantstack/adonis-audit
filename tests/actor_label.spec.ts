@@ -24,6 +24,7 @@ import { DatabaseAuditStore } from '../src/stores/database_store.js'
 import { InterleavedActorLabelError, NonTransactionalStoreError } from '../src/errors.js'
 import type { AuditActorLabelContext, AuditConfig, AuditEntry, AuditStore } from '../src/types.js'
 import { testEngine } from './helpers/app.js'
+import { entryFixture } from '../src/testing/contract.js'
 
 // ---------------------------------------------------------------------------
 // Dobles y utilidades
@@ -792,6 +793,282 @@ test.group('resolveActorLabel · ronda C1', () => {
     )
     assert.equal((await auditRow(eventA))?.name, 'Ana@Org')
     assert.equal((await auditRow(eventB))?.name, 'Bea@Org')
+  }).timeout(15_000)
+})
+
+/**
+ * Ronda C1-2 (reataque de la ronda C1).
+ *  - N1: la decisión (a) vale para TODA escritura de auditoría dentro de `fn`,
+ *    no solo para `log()`: también `activity().log()` y `write()`.
+ *  - N2: el turno de escritura solo se toma si hay un `read` pendiente en la
+ *    conexión, y se suelta antes de los sinks: quien no usa `ctx.read` no
+ *    espera a nadie, como en 1.0.0.
+ */
+test.group('resolveActorLabel · ronda C1-2', () => {
+  /** Dentro de `fn`, una escritura de auditoría con la trx de `fn` por `write`; después `fn` falla. */
+  async function writeInsideFailingFn(
+    trx: TransactionClientContract,
+    write: (inner: AuditManager, event: string, client: TransactionClientContract) => Promise<void>
+  ) {
+    const [outer, inner] = [uniqueEvent('n1-exterior'), uniqueEvent('n1-dentro')]
+    const innerAudit = manager({})
+    let innerDone = false
+    const audit = manager({
+      resolveActorLabel: (_a, ctx) =>
+        ctx.read(async (client) => {
+          await write(innerAudit, inner, client!)
+          innerDone = true
+          await failingQuery(client!)
+          return 'nunca'
+        }),
+    })
+    const outcome = await audit.log(outer, null, { trx, actor: actorRef('fuera') }).then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error })
+    )
+    return { outer, inner, outcome, innerDone: () => innerDone }
+  }
+
+  for (const [via, write] of [
+    [
+      '`activity().log()`',
+      (m: AuditManager, event: string, client: TransactionClientContract) =>
+        m.activity().making(event).queryOptions({ trx: client }).log(),
+    ],
+    [
+      '`write()`',
+      (m: AuditManager, event: string, client: TransactionClientContract) =>
+        m.write(entryFixture({ event }), { trx: client }),
+    ],
+  ] as const) {
+    test(`N1: una escritura por ${via} con trx dentro de \`fn\` y después un fallo de \`fn\` ⇒ el \`log\` exterior LANZA E_AUDIT_LABEL_INTERLEAVED`, async ({
+      assert,
+    }) => {
+      const trx = await db.transaction()
+      let result!: Awaited<ReturnType<typeof writeInsideFailingFn>>
+      try {
+        result = await withinMs(writeInsideFailingFn(trx, write), 5000, `N1 ${via}`)
+      } finally {
+        if (!trx.isCompleted) await trx.rollback()
+      }
+      assert.isTrue(result.innerDone(), 'la escritura interior había terminado bien')
+      assert.isFalse(result.outcome.ok, 'el ROLLBACK TO se llevó la fila interior: no puede callarse')
+      assert.instanceOf((result.outcome as any).error, InterleavedActorLabelError)
+      assert.isNull(await auditRow(result.outer))
+      assert.isNull(await auditRow(result.inner))
+    }).timeout(15_000)
+  }
+
+  test('N2: un sink que llama a `audit.log` con la misma trx no se cuelga (resolutor de un argumento, como en 1.0.0)', async ({
+    assert,
+  }) => {
+    const [outer, inner] = [uniqueEvent('n2-sink'), uniqueEvent('n2-sink-dentro')]
+    let audit!: AuditManager
+    let fired = false
+    let sinkTrx: TransactionClientContract | undefined
+    audit = manager({
+      resolveActorLabel: (actor) => `etiqueta:${(actor as any).uuid}`,
+      sinks: [
+        {
+          name: 'reentrante',
+          emit: async (entry) => {
+            if (fired || entry.event !== outer) return
+            fired = true
+            await audit.log(inner, null, { trx: sinkTrx, actor: actorRef('sink') })
+          },
+        },
+      ],
+    })
+    await withinMs(
+      inTrx(async (trx) => {
+        sinkTrx = trx
+        await audit.log(outer, null, { trx, actor: actorRef('fuera') })
+      }),
+      5000,
+      'N2 sink'
+    )
+    assert.equal((await auditRow(outer))?.name, 'etiqueta:fuera')
+    assert.equal((await auditRow(inner))?.name, 'etiqueta:sink')
+  }).timeout(15_000)
+
+  test('N2: con un `read` de otro evento abierto, la escritura espera su turno y lo SUELTA antes de los sinks (un sink que registra con `read` no se cuelga)', async ({
+    assert,
+  }) => {
+    const [first, outer, inner] = [uniqueEvent('n2-abierto'), uniqueEvent('n2-turno'), uniqueEvent('n2-turno-dentro')]
+    await withinMs(
+      inTrx(async (trx) => {
+        const uuid = await insertAccount(trx, 'Con Turno')
+        const firstOpen = deferred()
+        const opener = manager({
+          resolveActorLabel: (_a, ctx) =>
+            ctx.read(async (client) => {
+              firstOpen.resolve()
+              await sleep(50)
+              const row: any = await client!.from('test_accounts').where('uuid', uuid).first()
+              return row?.display_name ?? null
+            }),
+        })
+        const reader = manager({ resolveActorLabel: (_a, ctx) => readDisplayName(ctx, uuid) })
+        let fired = false
+        const audit = manager({
+          resolveActorLabel: () => 'sin read',
+          sinks: [
+            {
+              name: 'reentrante-con-read',
+              emit: async (entry) => {
+                if (fired || entry.event !== outer) return
+                fired = true
+                await reader.log(inner, null, { trx, actor: actorRef(uuid) })
+              },
+            },
+          ],
+        })
+        const opening = opener.log(first, null, { trx, actor: actorRef(uuid) })
+        await firstOpen.promise
+        // El `read` de `first` está abierto: la escritura de `outer` toma el turno.
+        await Promise.all([opening, audit.log(outer, null, { trx, actor: actorRef(uuid) })])
+      }),
+      5000,
+      'N2 turno y sinks'
+    )
+    assert.equal((await auditRow(first))?.name, 'Con Turno')
+    assert.equal((await auditRow(outer))?.name, 'sin read')
+    assert.equal((await auditRow(inner))?.name, 'Con Turno')
+  }).timeout(15_000)
+
+  test('N2: sin ningún `read` en la conexión, dos escrituras concurrentes no se serializan (un store que las coordina no se cuelga, como en 1.0.0)', async ({
+    assert,
+  }) => {
+    const [a, b] = [uniqueEvent('n2-a'), uniqueEvent('n2-b')]
+    const bStarted = deferred()
+    // Store transaccional que coordina dos eventos: el de `a` espera a que
+    // haya empezado el de `b`. En 1.0.0 las dos escrituras corren a la vez.
+    class CoordinatingStore extends DatabaseAuditStore {
+      async write(entry: AuditEntry, options?: any): Promise<void> {
+        if (entry.event === b) bStarted.resolve()
+        if (entry.event === a) await bStarted.promise
+        await super.write(entry, options)
+      }
+    }
+    const audit = manager({ store: new CoordinatingStore(), resolveActorLabel: () => 'sin read' })
+    await withinMs(
+      inTrx((trx) =>
+        Promise.all([
+          audit.log(a, null, { trx, actor: actorRef('a') }),
+          audit.log(b, null, { trx, actor: actorRef('b') }),
+        ]).then(() => {})
+      ),
+      5000,
+      'N2 sin read'
+    )
+    assert.isNotNull(await auditRow(a))
+    assert.isNotNull(await auditRow(b))
+  }).timeout(15_000)
+
+  /**
+   * La intercalación SAVEPOINT B → INSERT de A → fallo de B → ROLLBACK TO B,
+   * en Promise.all: o quedan las dos filas, o alguien lanza. Nunca pérdida
+   * silenciosa. A con etiqueta (con y sin `read` propio) y sin resolutor.
+   */
+  for (const variant of ['A sin resolutor', 'A con resolutor sin read', 'A con read'] as const) {
+    test(`N2: SAVEPOINT B → INSERT de A → fallo de B, ${variant}: las dos filas quedan o alguien lanza`, async ({
+      assert,
+    }) => {
+      const [eventA, eventB] = [uniqueEvent('n2-ia'), uniqueEvent('n2-ib')]
+      const trx = await db.transaction()
+      let outcomes!: { ok: boolean; error?: unknown }[]
+      try {
+        const uuid = await insertAccount(trx, 'Intercalada')
+        const bOpen = deferred()
+        const auditB = manager({
+          resolveActorLabel: (_a, ctx) =>
+            ctx.read(async (client) => {
+              bOpen.resolve()
+              await sleep(30)
+              await failingQuery(client!)
+              return 'nunca'
+            }),
+        })
+        const auditA = manager(
+          variant === 'A sin resolutor'
+            ? {}
+            : variant === 'A con resolutor sin read'
+              ? { resolveActorLabel: () => 'A' }
+              : { resolveActorLabel: (_a, ctx) => readDisplayName(ctx, uuid) }
+        )
+        const settle = (p: Promise<void>) =>
+          p.then(
+            () => ({ ok: true }),
+            (error: unknown) => ({ ok: false, error })
+          )
+        const logB = settle(auditB.log(eventB, null, { trx, actor: actorRef('b') }))
+        await bOpen.promise
+        const logA = settle(auditA.log(eventA, null, { trx, actor: actorRef(uuid) }))
+        outcomes = await withinMs(Promise.all([logA, logB]), 5000, 'intercalación')
+        await trx.commit()
+      } finally {
+        if (!trx.isCompleted) await trx.rollback().catch(() => {})
+      }
+      const rowA = await auditRow(eventA)
+      const someoneThrew = outcomes.some((o) => !o.ok)
+      assert.isTrue(rowA !== null || someoneThrew, 'la fila de A no puede perderse en silencio')
+      for (const outcome of outcomes.filter((o) => !o.ok)) {
+        assert.instanceOf(outcome.error, InterleavedActorLabelError, 'quien lanza, lanza por la intercalación')
+      }
+      if (!someoneThrew) assert.isNotNull(await auditRow(eventB), 'nadie lanzó: las dos filas quedan')
+    }).timeout(15_000)
+  }
+
+  /**
+   * La carrera de N2: A comprueba «no hay `read` pendiente», se salta el
+   * turno, y B abre su savepoint ANTES de que salga el INSERT de A. El INSERT
+   * cae en la ventana de B como SQL ajeno: si B falla, B LANZA.
+   */
+  test('N2: carrera — A se salta el turno y su INSERT cae en la ventana de B; B falla ⇒ B LANZA E_AUDIT_LABEL_INTERLEAVED', async ({
+    assert,
+  }) => {
+    const [eventA, eventB] = [uniqueEvent('n2-ca'), uniqueEvent('n2-cb')]
+    const aChecked = deferred()
+    const aMayInsert = deferred()
+    const aInserted = deferred()
+    // Store real con un `await` entre recibir la entrada y escribirla: ahí
+    // se abre la ventana de B.
+    class SlowStore extends DatabaseAuditStore {
+      async write(entry: AuditEntry, options?: any): Promise<void> {
+        aChecked.resolve()
+        await aMayInsert.promise
+        await super.write(entry, options)
+        aInserted.resolve()
+      }
+    }
+    const auditA = manager({ store: new SlowStore() })
+    const auditB = manager({
+      resolveActorLabel: (_a, ctx) =>
+        ctx.read(async (client) => {
+          aMayInsert.resolve()
+          await aInserted.promise
+          await failingQuery(client!)
+          return 'nunca'
+        }),
+    })
+    const trx = await db.transaction()
+    let outcomes!: { ok: boolean; error?: unknown }[]
+    try {
+      const settle = (p: Promise<void>) =>
+        p.then(
+          () => ({ ok: true }),
+          (error: unknown) => ({ ok: false, error })
+        )
+      const logA = settle(auditA.log(eventA, null, { trx, actor: actorRef('a') }))
+      await aChecked.promise
+      const logB = settle(auditB.log(eventB, null, { trx, actor: actorRef('b') }))
+      outcomes = await withinMs(Promise.all([logA, logB]), 5000, 'carrera')
+    } finally {
+      await trx.rollback().catch(() => {})
+    }
+    assert.isTrue(outcomes[0].ok, 'A terminó bien antes de que B fallara')
+    assert.isFalse(outcomes[1].ok, 'B deshizo la fila de A: lanza')
+    assert.instanceOf(outcomes[1].error, InterleavedActorLabelError)
   }).timeout(15_000)
 })
 
